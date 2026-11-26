@@ -56,7 +56,12 @@ async fn token_round_trips_and_the_second_write_wins() {
 #[tokio::test]
 async fn link_is_absent_before_anything_is_stored() {
     let db = common::db().await;
-    assert_eq!(db.link("/calendars/huy/work/", "ev1").await.unwrap(), None);
+    assert_eq!(
+        db.link_by_href("/calendars/huy/work/", "/calendars/huy/work/ev1.ics")
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -67,6 +72,7 @@ async fn link_upserts_and_reads_back_whole() {
     // there is no page id yet.
     let creating = Link {
         calendar_uri: "/calendars/huy/work/".into(),
+        href: "/calendars/huy/work/ev1.ics".into(),
         uid: "ev1".into(),
         notion_page_id: None,
         state: LinkState::Creating,
@@ -75,7 +81,9 @@ async fn link_upserts_and_reads_back_whole() {
     };
     db.put_link(&creating).await.unwrap();
     assert_eq!(
-        db.link("/calendars/huy/work/", "ev1").await.unwrap(),
+        db.link_by_href("/calendars/huy/work/", "/calendars/huy/work/ev1.ics")
+            .await
+            .unwrap(),
         Some(creating.clone())
     );
 
@@ -90,7 +98,9 @@ async fn link_upserts_and_reads_back_whole() {
     };
     db.put_link(&linked).await.unwrap();
     assert_eq!(
-        db.link("/calendars/huy/work/", "ev1").await.unwrap(),
+        db.link_by_href("/calendars/huy/work/", "/calendars/huy/work/ev1.ics")
+            .await
+            .unwrap(),
         Some(linked)
     );
 
@@ -103,7 +113,9 @@ async fn link_upserts_and_reads_back_whole() {
 
     // The same UID in a different calendar is a different link.
     assert_eq!(
-        db.link("/calendars/huy/personal/", "ev1").await.unwrap(),
+        db.link_by_href("/calendars/huy/personal/", "/calendars/huy/work/ev1.ics")
+            .await
+            .unwrap(),
         None
     );
 }
@@ -117,6 +129,7 @@ async fn every_link_state_round_trips() {
     {
         let link = Link {
             calendar_uri: "/calendars/huy/work/".into(),
+            href: format!("/calendars/huy/work/ev{i}.ics"),
             uid: format!("ev{i}"),
             notion_page_id: Some(format!("page-{i}")),
             state,
@@ -124,7 +137,10 @@ async fn every_link_state_round_trips() {
             notion_edited: None,
         };
         db.put_link(&link).await.unwrap();
-        let back = db.link(&link.calendar_uri, &link.uid).await.unwrap();
+        let back = db
+            .link_by_href(&link.calendar_uri, &link.href)
+            .await
+            .unwrap();
         assert_eq!(back, Some(link), "state {state:?} did not survive");
     }
 }
@@ -139,8 +155,9 @@ async fn an_unknown_state_in_the_table_is_an_error() {
         .execute(&db.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO event_link (calendar_uri, uid, state) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO event_link (calendar_uri, href, uid, state) VALUES ($1, $2, $3, $4)")
         .bind("/calendars/huy/work/")
+        .bind("/calendars/huy/work/ev1.ics")
         .bind("ev1")
         .bind("Linked") // right word, wrong case: a plausible future typo
         .execute(&db.pool)
@@ -148,7 +165,7 @@ async fn an_unknown_state_in_the_table_is_an_error() {
         .unwrap();
 
     let err = db
-        .link("/calendars/huy/work/", "ev1")
+        .link_by_href("/calendars/huy/work/", "/calendars/huy/work/ev1.ics")
         .await
         .expect_err("an uninterpretable row must not read back as a Link");
     assert!(matches!(err, Error::Storage(_)), "got {err:?}");

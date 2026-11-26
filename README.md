@@ -115,6 +115,11 @@ against. Implemented against it so far:
 - `src/notion.rs` -- the `Notion` port against the 2025-09-03 API, including
   creating the database from the template and reconciling its schema.
 
-What is left is the part that joins them: turning a `Change` into a Notion
-page (`src/mapping.rs` is still two `todo!()`s), suppressing the echo, and
-the Notion-to-calendar direction.
+- `src/mapping.rs` -- iCalendar to the five fields and back, rewriting the
+  original text in place rather than rebuilding it.
+- `src/bridge.rs` -- the join: a change becomes a page, a deletion becomes an
+  archive, and the echo is dropped.
+
+What is left is the Notion-to-calendar direction: polling `last_edited_time`
+and writing the result back through `push_to_calendar`, which exists and is
+unused.

@@ -184,7 +184,10 @@ mod tests {
             self.writes.lock().unwrap().push(token.to_string());
             Ok(())
         }
-        async fn link(&self, _calendar_uri: &str, _uid: &str) -> Result<Option<Link>> {
+        async fn link_by_href(&self, _calendar_uri: &str, _href: &str) -> Result<Option<Link>> {
+            Ok(None)
+        }
+        async fn link_by_uid(&self, _calendar_uri: &str, _uid: &str) -> Result<Option<Link>> {
             Ok(None)
         }
         async fn put_link(&self, _link: &Link) -> Result<()> {

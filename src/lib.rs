@@ -5,6 +5,7 @@
 //! crate's lib, and `src/main.rs` alone exposes nothing to link against. The
 //! binary is now a thin `main` over this.
 
+pub mod bridge;
 pub mod caldav;
 pub mod mapping;
 pub mod notion;

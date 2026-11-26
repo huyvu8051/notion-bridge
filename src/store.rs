@@ -111,6 +111,42 @@ impl PgStore {
     }
 }
 
+impl PgStore {
+    /// One row, found by whichever column the caller has. The column name is
+    /// never user input -- it is one of two literals chosen here -- so the
+    /// format is not an injection surface, and parameterising a column name
+    /// is not something Postgres allows anyway.
+    async fn one_link(
+        &self,
+        column: &str,
+        calendar_uri: &str,
+        value: &str,
+    ) -> Result<Option<Link>> {
+        let sql = format!(
+            "SELECT calendar_uri, href, uid, notion_page_id, state, etag_we_wrote, notion_edited \
+             FROM event_link WHERE calendar_uri = $1 AND {column} = $2"
+        );
+        let row = sqlx::query(&sql)
+            .bind(calendar_uri)
+            .bind(value)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+
+        let Some(row) = row else { return Ok(None) };
+        let raw: String = row.try_get("state").map_err(db)?;
+        Ok(Some(Link {
+            calendar_uri: row.try_get("calendar_uri").map_err(db)?,
+            href: row.try_get("href").map_err(db)?,
+            uid: row.try_get("uid").map_err(db)?,
+            notion_page_id: row.try_get("notion_page_id").map_err(db)?,
+            state: state_from_db(&raw)?,
+            etag_we_wrote: row.try_get("etag_we_wrote").map_err(db)?,
+            notion_edited: row.try_get("notion_edited").map_err(db)?,
+        }))
+    }
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn token(&self, collection: &str) -> Result<Option<String>> {
@@ -134,41 +170,28 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn link(&self, calendar_uri: &str, uid: &str) -> Result<Option<Link>> {
-        let row = sqlx::query(
-            "SELECT notion_page_id, state, etag_we_wrote, notion_edited \
-             FROM event_link WHERE calendar_uri = $1 AND uid = $2",
-        )
-        .bind(calendar_uri)
-        .bind(uid)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
+    async fn link_by_href(&self, calendar_uri: &str, href: &str) -> Result<Option<Link>> {
+        self.one_link("href", calendar_uri, href).await
+    }
 
-        let Some(row) = row else { return Ok(None) };
-        let raw: String = row.try_get("state").map_err(db)?;
-        Ok(Some(Link {
-            calendar_uri: calendar_uri.to_string(),
-            uid: uid.to_string(),
-            notion_page_id: row.try_get("notion_page_id").map_err(db)?,
-            state: state_from_db(&raw)?,
-            etag_we_wrote: row.try_get("etag_we_wrote").map_err(db)?,
-            notion_edited: row.try_get("notion_edited").map_err(db)?,
-        }))
+    async fn link_by_uid(&self, calendar_uri: &str, uid: &str) -> Result<Option<Link>> {
+        self.one_link("uid", calendar_uri, uid).await
     }
 
     async fn put_link(&self, link: &Link) -> Result<()> {
         sqlx::query(
             "INSERT INTO event_link \
-               (calendar_uri, uid, notion_page_id, state, etag_we_wrote, notion_edited) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (calendar_uri, uid) DO UPDATE SET \
+               (calendar_uri, href, uid, notion_page_id, state, etag_we_wrote, notion_edited) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (calendar_uri, href) DO UPDATE SET \
+               uid            = EXCLUDED.uid, \
                notion_page_id = EXCLUDED.notion_page_id, \
                state          = EXCLUDED.state, \
                etag_we_wrote  = EXCLUDED.etag_we_wrote, \
                notion_edited  = EXCLUDED.notion_edited",
         )
         .bind(&link.calendar_uri)
+        .bind(&link.href)
         .bind(&link.uid)
         .bind(&link.notion_page_id)
         .bind(state_to_db(link.state))

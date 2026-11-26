@@ -67,7 +67,11 @@ pub trait Store: Send + Sync {
     /// Written only after every change in the batch has been applied. A
     /// token saved early is a change lost on the next crash.
     async fn set_token(&self, collection: &str, token: &str) -> Result<()>;
-    async fn link(&self, calendar_uri: &str, uid: &str) -> Result<Option<Link>>;
+    /// What a calendar change names.
+    async fn link_by_href(&self, calendar_uri: &str, href: &str) -> Result<Option<Link>>;
+    /// What a Notion page names. The reverse direction holds a UID and no
+    /// href, so it needs the other way round.
+    async fn link_by_uid(&self, calendar_uri: &str, uid: &str) -> Result<Option<Link>>;
     async fn put_link(&self, link: &Link) -> Result<()>;
     async fn target(&self) -> Result<Option<NotionTarget>>;
     async fn set_target(&self, target: &NotionTarget) -> Result<()>;

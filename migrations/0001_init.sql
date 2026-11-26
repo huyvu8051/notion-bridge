@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sync_cursor (
 -- an orphaned page nobody is tracking.
 CREATE TABLE IF NOT EXISTS event_link (
     calendar_uri   text NOT NULL,
+    href           text NOT NULL,
     uid            text NOT NULL,
     notion_page_id text,
     -- Mirrors `LinkState`. The constraint is a second line of defence behind
@@ -35,7 +36,11 @@ CREATE TABLE IF NOT EXISTS event_link (
     -- The ETag the bridge itself last wrote, for echo suppression.
     etag_we_wrote  text,
     notion_edited  timestamptz,
-    PRIMARY KEY (calendar_uri, uid)
+    PRIMARY KEY (calendar_uri, href),
+    -- One UID per calendar, which CalDAV requires anyway: two resources
+    -- sharing one is the `no-uid-conflict` precondition. Enforcing it here
+    -- means the reverse lookup can never be ambiguous.
+    UNIQUE (calendar_uri, uid)
 );
 
 -- The Notion-to-calendar direction arrives holding a page id and has to find

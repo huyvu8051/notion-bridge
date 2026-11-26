@@ -55,6 +55,12 @@ pub struct EventFields {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
     pub calendar_uri: String,
+    /// The resource path, which is what a sync report names. The key is this
+    /// rather than the UID because a *deleted* resource arrives as an href
+    /// and nothing else -- its body, and the UID inside it, are already gone.
+    /// Keying on the UID would leave the bridge unable to say which Notion
+    /// page a deletion referred to.
+    pub href: String,
     pub uid: String,
     pub notion_page_id: Option<String>,
     pub state: LinkState,

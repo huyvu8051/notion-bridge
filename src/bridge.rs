@@ -1,0 +1,191 @@
+//! Turning one calendar change into one Notion page.
+//!
+//! This is where the four pieces meet, and where the two rules that are easy
+//! to state and easy to get wrong actually live: do not act on your own echo,
+//! and leave a trace before calling an API that cannot be asked twice.
+
+use crate::mapping;
+use crate::ports::{Calendar, Error, Notion, Result, Store};
+use crate::types::{Change, ChangeKind, Link, LinkState, NotionTarget};
+
+/// Everything the handler needs, so the loop can stay a loop.
+pub struct Bridge<'a> {
+    pub calendar_uri: &'a str,
+    pub notion: &'a dyn Notion,
+    pub store: &'a dyn Store,
+    pub target: &'a NotionTarget,
+}
+
+impl Bridge<'_> {
+    pub async fn apply(&self, change: &Change) -> Result<()> {
+        match &change.kind {
+            ChangeKind::Present { ics, etag } => self.present(&change.href, ics, etag).await,
+            ChangeKind::Gone => self.gone(&change.href).await,
+        }
+    }
+
+    async fn present(&self, href: &str, ics: &str, etag: &str) -> Result<()> {
+        let existing = self.store.link_by_href(self.calendar_uri, href).await?;
+
+        // The echo. A change carrying the tag this bridge last wrote is the
+        // calendar repeating what it was told, not a person editing. Pushing
+        // it to Notion would edit Notion, which would come back as a Notion
+        // change, which would be written to the calendar -- and round it
+        // goes. caldav-rs derives the tag from the content, so identical
+        // content really does mean an identical tag.
+        if existing.as_ref().and_then(|l| l.etag_we_wrote.as_deref()) == Some(etag) {
+            tracing::debug!(href, etag, "skipping our own echo");
+            return Ok(());
+        }
+
+        let Some(fields) = mapping::fields_from_ics(ics) else {
+            // Not an error: a VTODO, a VFREEBUSY, or something this bridge
+            // has no column for. Refusing the batch over it would stop every
+            // other event from syncing.
+            tracing::warn!(href, "no event fields in this object; leaving it alone");
+            return Ok(());
+        };
+
+        match existing {
+            Some(link) if link.state == LinkState::Linked => {
+                let page = link.notion_page_id.clone().ok_or_else(|| {
+                    Error::Storage(format!("link {href} is linked with no page id"))
+                })?;
+                self.notion.update_page(self.target, &page, &fields).await?;
+                self.store
+                    .put_link(&Link {
+                        uid: fields.uid.clone(),
+                        ..link
+                    })
+                    .await
+            }
+            // Archived, then seen again: the page is in Notion's trash and
+            // this bridge does not fish it out. A fresh page is made instead,
+            // which loses whatever was edited on the trashed one -- it was in
+            // the trash, so that is the lesser loss, but it is a loss and not
+            // an accident.
+            other => {
+                let revived = matches!(&other, Some(l) if l.state == LinkState::Archived);
+                if revived {
+                    tracing::info!(href, "previously archived; creating a new page");
+                }
+                self.create(href, &fields).await
+            }
+        }
+    }
+
+    async fn create(&self, href: &str, fields: &crate::types::EventFields) -> Result<()> {
+        // Written *before* the API call, not after. Notion has no idempotency
+        // key, so a crash between "page created" and "page id stored" would
+        // otherwise leave an orphan that the next pass cannot see and would
+        // duplicate. This row is the trace that makes the next pass able to
+        // ask the right question.
+        self.store
+            .put_link(&Link {
+                calendar_uri: self.calendar_uri.to_string(),
+                href: href.to_string(),
+                uid: fields.uid.clone(),
+                notion_page_id: None,
+                state: LinkState::Creating,
+                etag_we_wrote: None,
+                notion_edited: None,
+            })
+            .await?;
+
+        // And this is the question: the UID lives on the page, so Notion can
+        // be asked whether it already has one. That turns an API with no
+        // request key into one that can be retried.
+        let page = match self.notion.find_by_uid(self.target, &fields.uid).await? {
+            Some(found) => {
+                tracing::info!(href, page = %found, "page already existed; adopting it");
+                self.notion.update_page(self.target, &found, fields).await?;
+                found
+            }
+            None => self.notion.create_page(self.target, fields).await?,
+        };
+
+        self.store
+            .put_link(&Link {
+                calendar_uri: self.calendar_uri.to_string(),
+                href: href.to_string(),
+                uid: fields.uid.clone(),
+                notion_page_id: Some(page),
+                state: LinkState::Linked,
+                etag_we_wrote: None,
+                notion_edited: None,
+            })
+            .await
+    }
+
+    async fn gone(&self, href: &str) -> Result<()> {
+        let Some(link) = self.store.link_by_href(self.calendar_uri, href).await? else {
+            // Never seen it. A sync report keeps describing a deletion until
+            // the token moves past it, so arriving here twice is normal.
+            return Ok(());
+        };
+        if link.state == LinkState::Archived {
+            return Ok(());
+        }
+        if let Some(page) = &link.notion_page_id {
+            self.notion.archive_page(page).await?;
+        }
+        // The row stays. A later change for the same href has to be
+        // recognisable as a revival rather than a first sighting.
+        self.store
+            .put_link(&Link {
+                state: LinkState::Archived,
+                ..link
+            })
+            .await
+    }
+}
+
+/// Resolves the Notion side once per pass: creates the database if it is
+/// missing, puts back any column that has been deleted, and remembers the ids.
+pub async fn ensure_target(
+    notion: &dyn Notion,
+    store: &dyn Store,
+    parent_page_id: &str,
+) -> Result<NotionTarget> {
+    let target = notion.ensure_target(parent_page_id).await?;
+    store.set_target(&target).await?;
+    Ok(target)
+}
+
+/// Writes one Notion edit back to the calendar.
+///
+/// Through HTTP, like any other client, so the server validates it -- rather
+/// than reaching into its database, where nothing would.
+pub async fn push_to_calendar(
+    calendar: &dyn Calendar,
+    store: &dyn Store,
+    calendar_uri: &str,
+    link: &Link,
+    fields: &crate::types::EventFields,
+    current_ics: &str,
+    current_etag: &str,
+) -> Result<()> {
+    let Some(updated) = mapping::apply_fields_to_ics(current_ics, fields) else {
+        tracing::warn!(href = %link.href, "cannot rewrite this object; leaving it alone");
+        return Ok(());
+    };
+    if updated == current_ics {
+        // Nothing moved. Writing anyway would change the ETag, which the next
+        // sync would report as a change, which would be pushed to Notion.
+        return Ok(());
+    }
+    let new_etag = calendar
+        .put(&link.href, &updated, Some(current_etag))
+        .await?;
+    // Recorded here and nowhere else: this is the one tag the bridge wrote,
+    // and it is what the next sync pass compares against to recognise its
+    // own echo.
+    store
+        .put_link(&Link {
+            etag_we_wrote: Some(new_etag),
+            ..link.clone()
+        })
+        .await?;
+    let _ = calendar_uri;
+    Ok(())
+}
