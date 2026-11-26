@@ -6,6 +6,7 @@
 //! binary is now a thin `main` over this.
 
 pub mod mapping;
+pub mod notion;
 pub mod ports;
 pub mod store;
 pub mod types;
