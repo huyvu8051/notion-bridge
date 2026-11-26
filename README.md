@@ -70,6 +70,22 @@ Everything iCalendar can say and Notion cannot -- `RRULE`, `VALARM`,
 original text verbatim. The bridge edits that text rather than rebuilding it
 from Notion, or every round trip would quietly delete a recurrence rule.
 
+## Trying it without a Notion workspace
+
+`cargo run --example dry_run` does one pass against a real calendar with
+Notion replaced by a log line. It answers "what would the bridge do?" without
+touching anyone's workspace, which is the question worth answering before
+pointing it at a real one.
+
+```
+DATABASE_URL=postgres://…/bridge \
+CALDAV_BASE_URL=http://127.0.0.1:8099 CALDAV_USERNAME=… CALDAV_PASSWORD=… \
+CALDAV_COLLECTION=/calendars/you/work/ cargo run --example dry_run
+```
+
+Everything except the Notion calls is real in that run: the sync report, the
+token, the store, the link rows.
+
 ## Decisions
 
 - **Delete** archives the Notion page rather than deleting it. Archiving is
