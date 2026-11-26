@@ -17,6 +17,23 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# OpenTelemetry. Versions pinned to match caldav-rs and notion-caldav-saas,
+# the other two Rust services exporting into this cluster's Alloy collector --
+# they get read side by side on the same dashboards, and a version skew in the
+# SDK turns into a convention skew in the data.
+#
+# The `*_with_async_runtime` features are not optional extras. The default
+# batch processors and the default periodic reader each spawn a plain
+# std::thread with no Tokio reactor on it, and the reqwest client underneath
+# the OTLP exporter panics there with "there is no reactor running" the first
+# time it does I/O. Note the metrics one is spelled `periodicreader`, not
+# `periodic_reader`.
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "metrics", "internal-logs", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "experimental_logs_batch_log_processor_with_async_runtime", "experimental_metrics_periodicreader_with_async_runtime"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "trace", "logs", "metrics", "internal-logs"] }
+opentelemetry-appender-tracing = "0.33"
+tracing-opentelemetry = "0.34"
+
 # The iCalendar parser comes from the server rather than being written twice.
 # Two parsers that disagree about what an event says is a bug that only shows
 # up as "the calendar and Notion differ" long after the cause.

@@ -151,9 +151,17 @@ impl Calendar for CaldavClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
+            .map_err(|e| {
+                // Counted even though it never reached the server. A read
+                // that failed in the socket is still a read the bridge tried
+                // to make, and leaving it out hides the outage it is evidence
+                // of.
+                crate::metrics::calendar_read("sync", "transport_error");
+                Error::Transport(e.to_string())
+            })?;
 
         let status = response.status();
+        crate::metrics::calendar_read("sync", crate::metrics::status_class(status.as_u16()));
         let text = response
             .text()
             .await
@@ -172,9 +180,13 @@ impl Calendar for CaldavClient {
             .headers(self.headers())
             .send()
             .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
+            .map_err(|e| {
+                crate::metrics::calendar_read("get", "transport_error");
+                Error::Transport(e.to_string())
+            })?;
 
         let status = response.status();
+        crate::metrics::calendar_read("get", crate::metrics::status_class(status.as_u16()));
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -225,9 +237,18 @@ impl Calendar for CaldavClient {
             .body(ics.to_string())
             .send()
             .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
+            .map_err(|e| {
+                crate::metrics::calendar_write("put", "transport_error");
+                Error::Transport(e.to_string())
+            })?;
 
         let status = response.status();
+        // Every PUT, by its outcome -- including the 412s, which are the
+        // server refusing a write whose If-Match no longer matched. Counting
+        // only the successes would make a bridge that is losing every
+        // conditional write look like a bridge that is writing nothing, and
+        // those are opposite problems.
+        crate::metrics::calendar_write("put", crate::metrics::status_class(status.as_u16()));
         let etag = response
             .headers()
             .get(header::ETAG)
@@ -259,9 +280,13 @@ impl Calendar for CaldavClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
+            .map_err(|e| {
+                crate::metrics::calendar_write("delete", "transport_error");
+                Error::Transport(e.to_string())
+            })?;
 
         let status = response.status();
+        crate::metrics::calendar_write("delete", crate::metrics::status_class(status.as_u16()));
         // Already gone is the state that was asked for. It is also the normal
         // outcome of a replay: the token is stored after the batch, so a
         // crash mid-batch re-runs deletes that already happened.

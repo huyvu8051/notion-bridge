@@ -16,12 +16,17 @@ use notion_bridge::store::PgStore;
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,sqlx=warn".into()),
-        )
-        .init();
+    // Held for the whole of `main` so the batch processors flush on the way
+    // out -- which here is a real exit path, since the `select!` below
+    // returns on ctrl_c rather than being killed. `None` when no OTLP
+    // endpoint is configured, in which case this installed exactly the
+    // stdout subscriber the bridge has always had and there is nothing to
+    // flush.
+    let _otel = notion_bridge::telemetry::init();
+    // Registers the observable gauges before the first pass, so that "how far
+    // behind is it" has an answer during the window where it is most worth
+    // asking: a pod that has just started and has not finished a pass yet.
+    notion_bridge::metrics::init();
 
     // No defaults for any of these. A bridge that starts against whatever
     // happened to be in the environment is a bridge that writes someone

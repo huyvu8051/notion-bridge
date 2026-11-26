@@ -158,10 +158,44 @@ pub fn default_headers(token: &str) -> Result<reqwest::header::HeaderMap> {
     Ok(h)
 }
 
+/// A request's operation name, for metrics.
+///
+/// Derived from the method and the *shape* of the path, never from the path
+/// itself: `/v1/data_sources/<id>/query` and `/v1/pages/<id>` both carry
+/// identifiers, and an identifier in a metric label is an unbounded series
+/// count and, for a page id, a pointer at somebody's data.
+///
+/// `update_page` and `archive_page` are both `PATCH /v1/pages/{id}` and are
+/// deliberately not split here. Telling them apart means reading the body for
+/// `in_trash`, and a transport-level counter that inspects bodies to label
+/// itself is the kind of thing that later gets a calendar summary into a
+/// label by accident. The two are distinguishable in the trace instead, where
+/// the span carries the call that made them.
+pub(crate) fn operation_of(method: Method, path: &str) -> &'static str {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match (method, segments.as_slice()) {
+        (Method::Post, ["v1", "databases"]) => "create_database",
+        (Method::Post, ["v1", "search"]) => "search",
+        (Method::Post, ["v1", "pages"]) => "create_page",
+        (Method::Patch, ["v1", "pages", _]) => "patch_page",
+        (Method::Get, ["v1", "data_sources", _]) => "fetch_schema",
+        (Method::Patch, ["v1", "data_sources", _]) => "update_schema",
+        (Method::Post, ["v1", "data_sources", _, "query"]) => "query",
+        _ => "other",
+    }
+}
+
 #[async_trait]
 impl Http for ReqwestHttp {
     async fn send(&self, req: Request) -> Result<Response> {
         let url = format!("{}{}", self.base, req.path);
+        // Measured here, in the real transport, and not in `NotionClient`.
+        // A single logical operation can be several requests -- `ensure_target`
+        // is up to three, `changed_since` is one per page of results -- and
+        // the question this answers is about the rate limit, which counts
+        // requests. Counting operations would have said 1 where Notion saw 14.
+        let operation = operation_of(req.method, &req.path);
+        let started = std::time::Instant::now();
         let mut rb = match req.method {
             Method::Get => self.client.get(url),
             Method::Post => self.client.post(url),
@@ -170,11 +204,24 @@ impl Http for ReqwestHttp {
         if let Some(body) = &req.body {
             rb = rb.json(body);
         }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
+        let resp = rb.send().await.map_err(|e| {
+            // A transport failure never reached Notion and has no status, but
+            // it is still a request that was attempted and still counts
+            // against a retry budget. Dropping it would make the counter
+            // disagree with reality exactly when things are going wrong.
+            crate::metrics::notion_request(
+                operation,
+                "transport_error",
+                started.elapsed().as_secs_f64(),
+            );
+            Error::Transport(e.to_string())
+        })?;
         let status = resp.status().as_u16();
+        crate::metrics::notion_request(
+            operation,
+            crate::metrics::status_class(status),
+            started.elapsed().as_secs_f64(),
+        );
         let text = resp
             .text()
             .await
