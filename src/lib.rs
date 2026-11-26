@@ -8,8 +8,10 @@
 pub mod bridge;
 pub mod caldav;
 pub mod mapping;
+pub mod metrics;
 pub mod notion;
 pub mod ports;
 pub mod store;
 pub mod sync;
+pub mod telemetry;
 pub mod types;

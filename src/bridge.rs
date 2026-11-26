@@ -35,6 +35,10 @@ impl Bridge<'_> {
         // content really does mean an identical tag.
         if existing.as_ref().and_then(|l| l.etag_we_wrote.as_deref()) == Some(etag) {
             tracing::debug!(href, etag, "skipping our own echo");
+            // The loop-breaker working. It is otherwise completely silent, so
+            // without this counter the only way to know the guard still
+            // fires is that the bridge has not melted down yet.
+            crate::metrics::echo_suppressed(crate::metrics::CALENDAR_TO_NOTION, "etag");
             return Ok(());
         }
 
@@ -208,6 +212,11 @@ pub const NOTION_CURSOR: &str = "notion:last-edited";
 pub const OVERLAP: chrono::Duration = chrono::Duration::seconds(5);
 
 /// One pass of the Notion-to-calendar direction.
+///
+/// Instrumented inside the function rather than at the call site, which is
+/// the opposite of the calendar direction -- there, `sync_once` retries
+/// itself and the span had to wrap the retry. Here one call is one pass, so
+/// the span belongs where the work is and the caller stays a `loop`.
 pub async fn pull_from_notion(
     notion: &dyn Notion,
     calendar: &dyn Calendar,
@@ -215,46 +224,110 @@ pub async fn pull_from_notion(
     calendar_uri: &str,
     target: &NotionTarget,
 ) -> Result<()> {
-    let since = store
-        .token(NOTION_CURSOR)
-        .await?
-        .filter(|s| !s.is_empty())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-        .map(|t| t.with_timezone(&chrono::Utc));
+    use tracing::Instrument;
 
-    let pages = notion
-        .changed_since(target, since.map(|t| t - OVERLAP))
-        .await?;
-
-    let mut newest = since;
-    for (page_id, fields, edited) in pages {
-        apply_notion_page(
-            notion,
-            target,
-            calendar,
-            store,
-            calendar_uri,
-            &page_id,
-            &fields,
-            edited,
-        )
-        .await?;
-        newest = Some(match newest {
-            Some(n) if n >= edited => n,
-            _ => edited,
-        });
-    }
-
-    // Stored last, and stored as Notion's own value rather than this
-    // machine's clock. A watermark taken from the local clock loses every
-    // page edited inside the skew, silently and permanently.
-    if let Some(mark) = newest {
-        store.set_token(NOTION_CURSOR, &mark.to_rfc3339()).await?;
-    }
-    Ok(())
+    let span = tracing::info_span!(
+        "bridge.pass",
+        direction = crate::metrics::NOTION_TO_CALENDAR,
+        // The data source id, not the page titles or anything in them. It
+        // identifies which database the bridge is talking to, which is the
+        // only part of this that is an operational fact.
+        data_source = %target.data_source_id,
+        changes = tracing::field::Empty,
+        "otel.status_code" = tracing::field::Empty,
+    );
+    let started = std::time::Instant::now();
+    let (outcome, applied) = pull_pass(notion, calendar, store, calendar_uri, target)
+        .instrument(span)
+        .await;
+    crate::metrics::pass(
+        crate::metrics::NOTION_TO_CALENDAR,
+        started.elapsed().as_secs_f64(),
+        applied,
+        outcome.is_ok(),
+    );
+    outcome
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The pass itself. Split out so the span above wraps exactly one call and
+/// the counting is not tangled into the early returns.
+async fn pull_pass(
+    notion: &dyn Notion,
+    calendar: &dyn Calendar,
+    store: &dyn Store,
+    calendar_uri: &str,
+    target: &NotionTarget,
+) -> (Result<()>, u64) {
+    let span = tracing::Span::current();
+    let mut applied: u64 = 0;
+    let outcome = async {
+        let since = store
+            .token(NOTION_CURSOR)
+            .await?
+            .filter(|s| !s.is_empty())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .map(|t| t.with_timezone(&chrono::Utc));
+        // Reported before the pass rather than after, so an age is available
+        // even when the pass that follows fails. A bridge that cannot reach
+        // Notion is exactly when "how far behind is it" needs an answer, and
+        // a gauge that only updates on success goes quiet precisely then.
+        if let Some(mark) = since {
+            crate::metrics::notion_watermark(mark);
+        }
+
+        let pages = notion
+            .changed_since(target, since.map(|t| t - OVERLAP))
+            .await?;
+
+        let mut newest = since;
+        for (page_id, fields, edited) in pages {
+            // Only a page that actually moved something counts. A pass that
+            // re-reads the five-second overlap window and writes nothing has
+            // applied no changes, and calling that "15 changes applied" would
+            // make an idle bridge look permanently busy -- which is the exact
+            // reading this instrumentation exists to make impossible.
+            if apply_notion_page(
+                notion,
+                target,
+                calendar,
+                store,
+                calendar_uri,
+                &page_id,
+                &fields,
+                edited,
+            )
+            .await?
+            {
+                applied += 1;
+            }
+            newest = Some(match newest {
+                Some(n) if n >= edited => n,
+                _ => edited,
+            });
+        }
+
+        // Stored last, and stored as Notion's own value rather than this
+        // machine's clock. A watermark taken from the local clock loses every
+        // page edited inside the skew, silently and permanently.
+        if let Some(mark) = newest {
+            store.set_token(NOTION_CURSOR, &mark.to_rfc3339()).await?;
+            crate::metrics::notion_watermark(mark);
+        }
+        Ok(())
+    }
+    .await;
+
+    // `as i64`: see the same cast in `sync.rs`. u64 does not survive
+    // tracing-opentelemetry as a number.
+    span.record("changes", applied as i64);
+    if outcome.is_err() {
+        span.record("otel.status_code", "ERROR");
+    }
+    (outcome, applied)
+}
+
+/// `Ok(true)` when this page caused a write to the calendar, `Ok(false)` when
+/// it was recognised as already applied or as the calendar's own echo.
 async fn apply_notion_page(
     notion: &dyn Notion,
     target: &NotionTarget,
@@ -264,7 +337,7 @@ async fn apply_notion_page(
     page_id: &str,
     fields: &crate::types::EventFields,
     edited: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
+) -> Result<bool> {
     // A page authored in Notion has no UID yet -- the column is only filled
     // by events that arrived from the calendar. Minting one here is what
     // makes this direction work at all; without it `apply_fields_to_ics`
@@ -287,7 +360,14 @@ async fn apply_notion_page(
     // not the echo guard -- it is the guard against re-reading the same edit
     // -- and it only has to be cheap.
     if link.as_ref().and_then(|l| l.notion_edited) == Some(edited) {
-        return Ok(());
+        // Not an echo in the loop sense -- nothing is going round -- but it
+        // is the same shape of saved write, and counting it separately keeps
+        // the `identical` series meaning only the real guard. The overlap
+        // window exists to re-ask for five seconds of pages, so this should
+        // always be non-zero; a zero here means the window stopped
+        // overlapping and pages are being missed at the boundary.
+        crate::metrics::echo_suppressed(crate::metrics::NOTION_TO_CALENDAR, "already_applied");
+        return Ok(false);
     }
 
     let (href, current) = match &link {
@@ -322,16 +402,30 @@ async fn apply_notion_page(
 
     let Some(updated) = crate::mapping::apply_fields_to_ics(&base, fields) else {
         tracing::warn!(href, "cannot rewrite this object; leaving it alone");
-        return Ok(());
+        return Ok(false);
     };
 
     // The echo guard for this direction, and it needs no bookkeeping: if the
     // calendar already says exactly this, the change came from the calendar
     // in the first place. caldav-rs derives its tag from the content, so not
     // writing means no new tag, which means nothing to echo back.
+    // Measured, 2026-11-26, against a real caldav-rs and a stub Notion: this
+    // branch never fires for an object that already exists. `apply_fields_to_ics`
+    // ends by setting DTSTAMP to `Utc::now()` (and bumping SEQUENCE) whenever the
+    // object has one, so `updated` is never byte-identical to `current_ics` --
+    // and every Notion poll that sees a bumped `last_edited_time` writes the
+    // calendar again with no field having changed. The outbound `etag` guard
+    // then absorbs the echo, which is why this has never shown up as a loop.
+    //
+    // Left as it is and counted rather than fixed here: the fix belongs in
+    // `mapping`, where the comparison would have to happen before the DTSTAMP
+    // bump rather than after it, and that is a behaviour change with its own
+    // tests to write. The counter is what makes the claim checkable -- when
+    // the fix lands, this series stops being flat at zero.
     if Some(&updated) == current.as_ref().map(|(ics, _)| ics) {
+        crate::metrics::echo_suppressed(crate::metrics::NOTION_TO_CALENDAR, "identical");
         store_edited(store, calendar_uri, &href, page_id, fields, edited, None).await?;
-        return Ok(());
+        return Ok(false);
     }
 
     let new_etag = calendar.put(&href, &updated, if_match.as_deref()).await?;
@@ -351,7 +445,8 @@ async fn apply_notion_page(
         edited,
         Some(new_etag),
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -82,6 +82,15 @@ where
 /// A failed pass is logged and retried on the next tick rather than ending
 /// the loop: the token did not move, so nothing was lost, and the usual
 /// cause is the calendar being briefly unreachable.
+///
+/// One span per pass, created here rather than inside `sync_once` so that
+/// the span covers a *pass* and not a *call*: `sync_once` retries itself once
+/// when the server refuses the token, and two spans for one tick would make
+/// the pass rate in Tempo disagree with the pass rate in Mimir.
+///
+/// The collection URI is on the span but not on any metric label. It is a
+/// path that names a person's calendar; a span is bounded and queried by
+/// hand, a label is forever and multiplies every series.
 pub async fn run<C, S, H, F>(
     calendar: &C,
     store: &S,
@@ -95,8 +104,42 @@ where
     H: Fn(&Change) -> F,
     F: Future<Output = Result<()>>,
 {
+    use tracing::Instrument;
+
     loop {
-        match sync_once(calendar, store, collection, &handler).await {
+        let span = tracing::info_span!(
+            "bridge.pass",
+            direction = crate::metrics::CALENDAR_TO_NOTION,
+            %collection,
+            changes = tracing::field::Empty,
+            "otel.status_code" = tracing::field::Empty,
+        );
+        let started = std::time::Instant::now();
+        let outcome = async {
+            let outcome = sync_once(calendar, store, collection, &handler).await;
+            let span = tracing::Span::current();
+            match &outcome {
+                // `as i64`, deliberately. `tracing` has no `Value` impl
+                // for `usize`, and tracing-opentelemetry 0.34 implements
+                // `record_i64` but not `record_u64`, so anything else here
+                // falls through to Debug and arrives as the string "3".
+                Ok(n) => span.record("changes", *n as i64),
+                Err(_) => span.record("otel.status_code", "ERROR"),
+            };
+            outcome
+        }
+        .instrument(span)
+        .await;
+
+        let applied = *outcome.as_ref().unwrap_or(&0) as u64;
+        crate::metrics::pass(
+            crate::metrics::CALENDAR_TO_NOTION,
+            started.elapsed().as_secs_f64(),
+            applied,
+            outcome.is_ok(),
+        );
+
+        match outcome {
             Ok(0) => tracing::debug!(%collection, "nothing changed"),
             Ok(n) => tracing::info!(%collection, changes = n, "batch applied"),
             Err(e) => tracing::error!(%collection, error = %e, "sync failed; retrying"),
