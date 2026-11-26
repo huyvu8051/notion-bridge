@@ -79,7 +79,29 @@ from Notion, or every round trip would quietly delete a recurrence rule.
 - **Notion is not the source of truth for the event**, only for the five
   fields above.
 
+## Storage
+
+Three tables, in `migrations/0001_init.sql`: `sync_cursor` (the per-collection
+token), `event_link` (one row per UID per calendar -- page id, state, the ETag
+the bridge wrote, the last Notion edit), and `notion_target`, which holds the
+data source id and the five property ids in exactly one row.
+
+The migration runs in full on every process start, so every statement in it is
+`IF NOT EXISTS` and the whole file runs inside a transaction holding a fixed
+advisory lock. Both halves are needed: idempotence alone does not survive two
+replicas booting together, because `CREATE TABLE IF NOT EXISTS` lets both
+proceed and then fails one of them on a duplicate `pg_type` entry. A failed
+migration is returned, never logged and continued.
+
+Tests want a real Postgres and take a schema each, so they run in parallel:
+
+```
+PGPASSWORD=bench psql -h 127.0.0.1 -p 55432 -U postgres -c "CREATE DATABASE bridge_store"
+DATABASE_URL=postgres://postgres:bench@127.0.0.1:55432/bridge_store cargo test
+```
+
 ## Status
 
 Scaffolding. `src/types.rs` and `src/ports.rs` are the contract the rest is
-written against; nothing else is implemented yet.
+written against. `src/store.rs` implements `Store`; nothing else is
+implemented yet.

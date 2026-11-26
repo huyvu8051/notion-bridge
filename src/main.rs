@@ -6,10 +6,6 @@
 //! Nothing reaches into the server's database, so the server's schema stays
 //! the server's business.
 
-pub mod mapping;
-pub mod ports;
-pub mod types;
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
