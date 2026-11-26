@@ -1,0 +1,69 @@
+//! The three seams, as traits.
+//!
+//! Each is implemented once against the real thing and once as a fake in
+//! tests. The point is not abstraction for its own sake: the echo-suppression
+//! and conflict rules are the parts most likely to be wrong, and they are
+//! only testable at all if Notion and the calendar can be faked.
+
+use crate::types::*;
+use async_trait::async_trait;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The stored sync token is no longer one the server recognises. RFC 6578
+    /// says refuse rather than resync, and caldav-rs does: the caller must
+    /// start again from nothing. Treating this as a transient failure is how
+    /// a bridge gets stuck forever after a collection is recreated.
+    #[error("sync token rejected; a full resync is required")]
+    SyncTokenInvalid,
+    #[error("transport: {0}")]
+    Transport(String),
+    #[error("unexpected response: {0}")]
+    Protocol(String),
+    #[error("storage: {0}")]
+    Storage(String),
+}
+
+#[async_trait]
+pub trait Calendar: Send + Sync {
+    /// `None` token means "I have nothing": the whole collection comes back.
+    async fn sync(&self, collection: &str, token: Option<&str>) -> Result<SyncBatch>;
+    /// Writes an object. `if_match` carries the tag the caller believes is
+    /// current; `None` means "create only if absent".
+    async fn put(&self, href: &str, ics: &str, if_match: Option<&str>) -> Result<String>;
+    async fn delete(&self, href: &str, if_match: Option<&str>) -> Result<()>;
+}
+
+#[async_trait]
+pub trait Notion: Send + Sync {
+    /// Creates the database from the template if it is missing, and puts back
+    /// any property that has been deleted since. Returns the ids to use.
+    async fn ensure_target(&self, parent_page_id: &str) -> Result<NotionTarget>;
+    /// The page carrying this UID, if Notion already has one. This is the
+    /// only way to make creation idempotent: the API has no request key, so
+    /// the UID stored on the page becomes one.
+    async fn find_by_uid(&self, target: &NotionTarget, uid: &str) -> Result<Option<String>>;
+    async fn create_page(&self, target: &NotionTarget, fields: &EventFields) -> Result<String>;
+    async fn update_page(&self, target: &NotionTarget, page_id: &str, fields: &EventFields) -> Result<()>;
+    async fn archive_page(&self, page_id: &str) -> Result<()>;
+    /// Pages edited after `since`, for the Notion-to-calendar direction.
+    async fn changed_since(
+        &self,
+        target: &NotionTarget,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Vec<(String, EventFields, chrono::DateTime<chrono::Utc>)>>;
+}
+
+#[async_trait]
+pub trait Store: Send + Sync {
+    async fn token(&self, collection: &str) -> Result<Option<String>>;
+    /// Written only after every change in the batch has been applied. A
+    /// token saved early is a change lost on the next crash.
+    async fn set_token(&self, collection: &str, token: &str) -> Result<()>;
+    async fn link(&self, calendar_uri: &str, uid: &str) -> Result<Option<Link>>;
+    async fn put_link(&self, link: &Link) -> Result<()>;
+    async fn target(&self) -> Result<Option<NotionTarget>>;
+    async fn set_target(&self, target: &NotionTarget) -> Result<()>;
+}

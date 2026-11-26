@@ -1,0 +1,23 @@
+[package]
+name = "notion-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "macros"] }
+chrono = "0.4"
+quick-xml = "0.37"
+base64 = "0.22"
+async-trait = "0.1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The iCalendar parser comes from the server rather than being written twice.
+# Two parsers that disagree about what an event says is a bug that only shows
+# up as "the calendar and Notion differ" long after the cause.
+caldav-rs = { git = "https://github.com/huyvu8051/caldav-rs" }
