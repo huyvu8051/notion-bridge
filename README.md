@@ -81,5 +81,16 @@ from Notion, or every round trip would quietly delete a recurrence rule.
 
 ## Status
 
-Scaffolding. `src/types.rs` and `src/ports.rs` are the contract the rest is
-written against; nothing else is implemented yet.
+`src/types.rs` and `src/ports.rs` are the contract the rest is written
+against. Implemented against it so far:
+
+- `src/caldav.rs` -- the `Calendar` port over HTTP: `REPORT sync-collection`,
+  `PUT`, `DELETE`, Basic auth, configured from `CALDAV_BASE_URL`,
+  `CALDAV_USERNAME`, `CALDAV_PASSWORD` and `CALDAV_COLLECTION`.
+- `src/sync.rs` -- the loop above, with the calendar, the store and the
+  per-change handler as parameters, so the Notion side plugs into the handler
+  and the tests fake both ends.
+
+The Notion side and the mapping are not. Running the binary with the four
+variables set watches the calendar and logs what changed; without them it
+says so and stops.

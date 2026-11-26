@@ -21,3 +21,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Two parsers that disagree about what an event says is a bug that only shows
 # up as "the calendar and Notion differ" long after the cause.
 caldav-rs = { git = "https://github.com/huyvu8051/caldav-rs" }
+
+[dev-dependencies]
+# The CalDAV client is tested over a real socket, so the reqwest wiring --
+# method, headers, body, status mapping -- is exercised rather than described.
+# A one-shot TCP listener is all that takes; no CalDAV server is involved.
+tokio = { version = "1", features = ["net", "io-util"] }
