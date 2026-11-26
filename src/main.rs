@@ -7,6 +7,7 @@
 //! the server's business.
 
 pub mod mapping;
+pub mod notion;
 pub mod ports;
 pub mod types;
 
