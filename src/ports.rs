@@ -46,7 +46,12 @@ pub trait Notion: Send + Sync {
     /// the UID stored on the page becomes one.
     async fn find_by_uid(&self, target: &NotionTarget, uid: &str) -> Result<Option<String>>;
     async fn create_page(&self, target: &NotionTarget, fields: &EventFields) -> Result<String>;
-    async fn update_page(&self, target: &NotionTarget, page_id: &str, fields: &EventFields) -> Result<()>;
+    async fn update_page(
+        &self,
+        target: &NotionTarget,
+        page_id: &str,
+        fields: &EventFields,
+    ) -> Result<()>;
     async fn archive_page(&self, page_id: &str) -> Result<()>;
     /// Pages edited after `since`, for the Notion-to-calendar direction.
     async fn changed_since(

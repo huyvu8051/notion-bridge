@@ -21,3 +21,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Two parsers that disagree about what an event says is a bug that only shows
 # up as "the calendar and Notion differ" long after the cause.
 caldav-rs = { git = "https://github.com/huyvu8051/caldav-rs" }
+
+[dev-dependencies]
+# Schema-per-test names. v4 so two tests never collide, even across runs.
+uuid = { version = "1", features = ["v4"] }
