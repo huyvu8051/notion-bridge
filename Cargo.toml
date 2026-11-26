@@ -25,3 +25,7 @@ caldav-rs = { git = "https://github.com/huyvu8051/caldav-rs" }
 [dev-dependencies]
 # Schema-per-test names. v4 so two tests never collide, even across runs.
 uuid = { version = "1", features = ["v4"] }
+# The CalDAV client is tested over a real socket, so the reqwest wiring --
+# method, headers, body, status mapping -- is exercised rather than described.
+# A one-shot TCP listener is all that takes; no CalDAV server is involved.
+tokio = { version = "1", features = ["net", "io-util"] }

@@ -102,6 +102,19 @@ DATABASE_URL=postgres://postgres:bench@127.0.0.1:55432/bridge_store cargo test
 
 ## Status
 
-Scaffolding. `src/types.rs` and `src/ports.rs` are the contract the rest is
-written against. `src/store.rs` implements `Store`; nothing else is
-implemented yet.
+`src/types.rs` and `src/ports.rs` are the contract the rest is written
+against. Implemented against it so far:
+
+- `src/caldav.rs` -- the `Calendar` port over HTTP: `REPORT sync-collection`,
+  `PUT`, `DELETE`, Basic auth, configured from `CALDAV_BASE_URL`,
+  `CALDAV_USERNAME`, `CALDAV_PASSWORD` and `CALDAV_COLLECTION`.
+- `src/sync.rs` -- the loop above, with the calendar, the store and the
+  per-change handler as parameters, so the Notion side plugs into the handler
+  and the tests fake both ends.
+- `src/store.rs` -- `Store` over Postgres, with an idempotent migration.
+- `src/notion.rs` -- the `Notion` port against the 2025-09-03 API, including
+  creating the database from the template and reconciling its schema.
+
+What is left is the part that joins them: turning a `Change` into a Notion
+page (`src/mapping.rs` is still two `todo!()`s), suppressing the echo, and
+the Notion-to-calendar direction.
