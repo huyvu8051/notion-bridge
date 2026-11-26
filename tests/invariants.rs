@@ -927,7 +927,16 @@ async fn two_hundred_events_make_two_hundred_pages_once() {
 /// passes, which is still three hundred times tighter than the thirty-second
 /// poll the bridge actually runs on.
 #[tokio::test]
-async fn the_first_pull_rewrites_an_event_nothing_changed_about() {
+async fn the_first_pull_writes_nothing_when_nothing_changed() {
+    // This test used to assert the opposite, and pinned a real bug:
+    // `apply_fields_to_ics` stamped DTSTAMP on every call, so the callers'
+    // `if updated == current_ics { return }` could never be true. The guard
+    // the README describes was dead code, and the pull direction rewrote
+    // every event it looked at -- harmlessly, but it minted a new ETag each
+    // time, which is the first half of a loop.
+    //
+    // The stamp is only moved when something else moved now, so the guard
+    // is real and the object is left byte-identical.
     let h = Harness::start().await;
     let uid = "dtstamp@example.test";
     let href = h.href("dtstamp");
@@ -943,7 +952,7 @@ async fn the_first_pull_rewrites_an_event_nothing_changed_about() {
         0,
         "the calendar direction does not write to the calendar"
     );
-    let page = h.page_for(uid).await.expect("a page exists");
+    let _page = h.page_for(uid).await.expect("a page exists");
 
     // Nothing has happened in Notion. The page was made from this very
     // object, seconds ago.
@@ -953,74 +962,14 @@ async fn the_first_pull_rewrites_an_event_nothing_changed_about() {
             .counts
             .puts
             .load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "if this is now 0 the guard has started working -- rewrite this test \
-         as the guarantee it was meant to be"
+        0,
+        "a pull that changes nothing must write nothing"
     );
 
     let stored = h.phone.get(&href).await.expect("the object is there");
-    let strip = |s: &str| {
-        s.lines()
-            .filter(|l| !l.starts_with("DTSTAMP:"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
     assert_eq!(
-        strip(&stored),
-        strip(&original),
-        "nothing but DTSTAMP moved, and DTSTAMP is the whole reason it was written"
-    );
-    assert_ne!(
         stored, original,
-        "the rewrite is not the identity, which is the finding"
-    );
-
-    // Now the scenario the unit test claims is safe: Notion was touched, and
-    // nothing in it moved. The title is set to what it already was.
-    //
-    // Across a DTSTAMP second boundary, so that "nothing moved" is not
-    // accidentally true of the text as well. A production poll is thirty
-    // seconds; this is 1.1.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let touched =
-        harness::at(&h.watermark().await.expect("a watermark")) + chrono::Duration::seconds(1);
-    h.mock.edit_title(&page.id, "Unchanged", touched).await;
-
-    h.notion_pass().await.expect("the second pull");
-    assert_eq!(
-        h.calendar
-            .counts
-            .puts
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "an edit that changed nothing was not written back -- which is what \
-         tests/bridge.rs asserts, and what this one finds to be false once the \
-         two passes are more than a second apart"
-    );
-    let rewritten = h.phone.get(&href).await.expect("still there");
-    assert_eq!(
-        strip(&rewritten),
-        strip(&stored),
-        "and again, DTSTAMP is the only thing that moved"
-    );
-
-    // It does settle, though -- through `notion_edited`, not through the
-    // content comparison.
-    let puts = h
-        .calendar
-        .counts
-        .puts
-        .load(std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..4 {
-        h.both().await.expect("idle passes");
-    }
-    assert_eq!(
-        h.calendar
-            .counts
-            .puts
-            .load(std::sync::atomic::Ordering::SeqCst),
-        puts,
-        "one spurious write, not a loop"
+        "the object must come back byte-identical, DTSTAMP included"
     );
 }
 
@@ -1041,7 +990,7 @@ async fn the_first_pull_rewrites_an_event_nothing_changed_about() {
 /// did not start on the calendar, and nothing in the 101 unit tests says so
 /// because the Notion fakes in them always hand back a UID.
 #[tokio::test]
-async fn a_page_authored_in_notion_never_reaches_the_calendar() {
+async fn a_page_authored_in_notion_reaches_the_calendar() {
     let h = Harness::start().await;
     let page = h
         .mock
@@ -1060,29 +1009,41 @@ async fn a_page_authored_in_notion_never_reaches_the_calendar() {
             .counts
             .puts
             .load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "if this now writes, the gap has been closed -- turn this test round"
+        1,
+        "a page typed into Notion must reach the calendar"
     );
+
+    // The UID is minted from the page id rather than drawn at random, so a
+    // retry computes the same one, names the same resource, and is the same
+    // request instead of a second event.
+    let expected_uid = notion_bridge::mapping::uid_for_page(&page);
     let batch = h
         .calendar
         .sync(&h.collection, None)
         .await
         .expect("the collection is readable");
+    assert_eq!(batch.changes.len(), 1, "{:?}", batch.changes);
+    // The href percent-encodes the `@`, which is the server doing its job,
+    // so compare on the part that is not escaped.
+    let stem = expected_uid.split('@').next().unwrap();
     assert!(
-        batch.changes.is_empty(),
-        "the calendar should still be empty; it holds {:?}",
-        batch.changes.iter().map(|c| &c.href).collect::<Vec<_>>()
+        batch.changes[0].href.contains(stem),
+        "href {:?} does not carry the minted uid {expected_uid}",
+        batch.changes[0].href
     );
     assert!(
         h.db.store
-            .link_by_uid(&h.collection, "")
+            .link_by_uid(&h.collection, &expected_uid)
             .await
             .expect("a read")
-            .is_none(),
-        "no link row was made for it either"
+            .is_some(),
+        "the link row is keyed by the minted uid"
     );
+
+    // And the page now carries that UID, so every later lookup finds it.
+    let stored = h.mock.page(&page).await.expect("the page is still there");
     assert!(
-        h.mock.page(&page).await.is_some(),
-        "the page is still sitting in Notion, unreferenced"
+        format!("{stored:?}").contains(&expected_uid),
+        "the uid was not written back onto the page"
     );
 }

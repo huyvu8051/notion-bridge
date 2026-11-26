@@ -228,7 +228,17 @@ pub async fn pull_from_notion(
 
     let mut newest = since;
     for (page_id, fields, edited) in pages {
-        apply_notion_page(calendar, store, calendar_uri, &page_id, &fields, edited).await?;
+        apply_notion_page(
+            notion,
+            target,
+            calendar,
+            store,
+            calendar_uri,
+            &page_id,
+            &fields,
+            edited,
+        )
+        .await?;
         newest = Some(match newest {
             Some(n) if n >= edited => n,
             _ => edited,
@@ -244,7 +254,10 @@ pub async fn pull_from_notion(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_notion_page(
+    notion: &dyn Notion,
+    target: &NotionTarget,
     calendar: &dyn Calendar,
     store: &dyn Store,
     calendar_uri: &str,
@@ -252,6 +265,22 @@ async fn apply_notion_page(
     fields: &crate::types::EventFields,
     edited: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    // A page authored in Notion has no UID yet -- the column is only filled
+    // by events that arrived from the calendar. Minting one here is what
+    // makes this direction work at all; without it `apply_fields_to_ics`
+    // refuses the object and the page never reaches the calendar, forever,
+    // one WARN per pass.
+    //
+    // Derived from the page id rather than random, so a retry computes the
+    // same UID, names the same resource, and is the same request rather than
+    // a second event.
+    let mut fields = fields.clone();
+    let minted = fields.uid.trim().is_empty();
+    if minted {
+        fields.uid = crate::mapping::uid_for_page(page_id);
+    }
+    let fields = &fields;
+
     let link = store.link_by_uid(calendar_uri, &fields.uid).await?;
 
     // The overlap window hands back pages that were already applied. This is
@@ -306,6 +335,13 @@ async fn apply_notion_page(
     }
 
     let new_etag = calendar.put(&href, &updated, if_match.as_deref()).await?;
+    if minted {
+        // Written back so the page carries the key everything else looks it
+        // up by. Done after the calendar write rather than before: if this
+        // fails, the next pass mints the same UID from the same page id and
+        // simply tries again.
+        notion.update_page(target, page_id, fields).await?;
+    }
     store_edited(
         store,
         calendar_uri,

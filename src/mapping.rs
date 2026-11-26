@@ -138,6 +138,21 @@ pub fn apply_fields_to_ics(original: &str, fields: &EventFields) -> Option<Strin
 
     apply_end(&mut edit, event, fields, &zones);
 
+    // Nothing moved. Return the object untouched -- and in particular do not
+    // stamp it.
+    //
+    // This is load-bearing rather than tidy. The callers compare the rewrite
+    // against what the calendar already holds and skip the write when they
+    // are equal, which is what stops an edit from bouncing between the two
+    // sides forever. Bumping DTSTAMP unconditionally made that comparison
+    // always false, so the guard was dead code and every pass wrote. It also
+    // made the stamp a lie: DTSTAMP says when this *version* was made, and
+    // there is no new version.
+    let unchanged = edit.render(insert_at, crlf, trailing_newline);
+    if unchanged == original {
+        return Some(unchanged);
+    }
+
     // Both exist for other clients rather than for us: SEQUENCE is how they
     // tell a newer version from an older one, DTSTAMP is when this version
     // was made. Neither is added to an object that never had one.
@@ -928,15 +943,27 @@ BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     #[test]
     fn sequence_is_bumped_and_dtstamp_refreshed_only_where_they_exist() {
+        // Writing the same fields back is not a new version, so neither
+        // stamp moves and the object comes back byte-identical. This used to
+        // assert the opposite, which is how the no-op guard in the callers
+        // became dead code: it compares the rewrite against what the
+        // calendar holds, and an unconditional DTSTAMP made them never equal.
         let f = fields_from_ics(PLAIN).unwrap();
-        let out = apply_fields_to_ics(PLAIN, &f).unwrap();
+        let same = apply_fields_to_ics(PLAIN, &f).unwrap();
+        assert_eq!(same, PLAIN, "an unchanged event must not be restamped");
+
+        // A real change is a new version, and then both move.
+        let mut changed = f.clone();
+        changed.summary = "Something else".into();
+        let out = apply_fields_to_ics(PLAIN, &changed).unwrap();
         assert!(out.contains("SEQUENCE:4\r\n"), "{out}");
         assert!(!out.contains("DTSTAMP:20260101T000000Z"), "{out}");
         assert!(out.contains("DTSTAMP:20"), "{out}");
 
         let bare = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:bare\r\n\
 DTSTART:20260105T090000Z\r\nSUMMARY:Bare\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let f = fields_from_ics(bare).unwrap();
+        let mut f = fields_from_ics(bare).unwrap();
+        f.summary = "Changed".into();
         let out = apply_fields_to_ics(bare, &f).unwrap();
         assert!(!out.contains("SEQUENCE"), "{out}");
         assert!(!out.contains("DTSTAMP"), "{out}");

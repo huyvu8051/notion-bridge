@@ -622,3 +622,40 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
         "an update must not overwrite blind"
     );
 }
+
+#[tokio::test]
+async fn a_page_authored_in_notion_reaches_the_calendar() {
+    // The case that did not work at all: a row typed into Notion has no
+    // CalDAV UID, because that column is only filled by events arriving from
+    // the calendar. Without one the rewriter refuses the object and the page
+    // never leaves Notion -- silently, one WARN per pass, forever.
+    let (notion, cal, store, t) = (
+        NotionPages::default(),
+        FakeCalendar::default(),
+        FakeStore::default(),
+        target(),
+    );
+    let mut blank = fields("", "Typed straight into Notion");
+    blank.uid = String::new();
+    notion
+        .pages
+        .lock()
+        .unwrap()
+        .push(("page-xyz".into(), blank, at("2026-01-02T10:00:00Z")));
+
+    pull_from_notion(&notion, &cal, &store, CAL, &t)
+        .await
+        .unwrap();
+
+    let puts = cal.puts.lock().unwrap().clone();
+    assert_eq!(puts.len(), 1, "nothing reached the calendar: {puts:?}");
+    // The UID is derived from the page id, so a retry names the same
+    // resource instead of creating a second event.
+    assert!(
+        puts[0].0.contains("notion-pagexyz@notion-bridge"),
+        "{:?}",
+        puts[0]
+    );
+    let (ics, _) = cal.get(&puts[0].0).await.unwrap().unwrap();
+    assert!(ics.contains("SUMMARY:Typed straight into Notion"), "{ics}");
+}
