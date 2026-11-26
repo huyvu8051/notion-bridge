@@ -133,6 +133,9 @@ mod tests {
 
     #[async_trait]
     impl Calendar for FakeCalendar {
+        async fn get(&self, _href: &str) -> Result<Option<(String, String)>> {
+            Ok(None)
+        }
         async fn sync(&self, _collection: &str, token: Option<&str>) -> Result<SyncBatch> {
             self.asked_with
                 .lock()

@@ -54,7 +54,23 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         async move { bridge.apply(&change).await }
     };
 
-    tracing::info!(collection = %collection, "watching the calendar");
+    // The other direction, on its own timer. Notion has no equivalent of a
+    // sync token -- it answers "edited after this timestamp" and nothing
+    // else -- so this is a poll, and a poll is the floor rather than a
+    // stopgap: a webhook that is never delivered while the bridge is being
+    // redeployed loses that change silently, with nothing to notice it by.
+    let pull = async {
+        loop {
+            if let Err(e) =
+                bridge::pull_from_notion(&notion, &calendar, &store, &collection, &target).await
+            {
+                tracing::warn!(error = %e, "notion pass failed; retrying");
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    };
+
+    tracing::info!(collection = %collection, "watching both sides");
     tokio::select! {
         _ = notion_bridge::sync::run(
             &calendar,
@@ -63,6 +79,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             Duration::from_secs(30),
             handler,
         ) => {}
+        _ = pull => {}
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
     }
     Ok(())

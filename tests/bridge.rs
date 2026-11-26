@@ -68,6 +68,7 @@ impl Notion for FakeNotion {
 
 #[derive(Default)]
 struct FakeStore {
+    tokens: Mutex<Vec<(String, String)>>,
     links: Mutex<Vec<Link>>,
     /// Every state a link passed through, so "wrote the row before calling
     /// Notion" is an assertion rather than a hope.
@@ -76,10 +77,21 @@ struct FakeStore {
 
 #[async_trait]
 impl Store for FakeStore {
-    async fn token(&self, _c: &str) -> Result<Option<String>> {
-        Ok(None)
+    async fn token(&self, c: &str) -> Result<Option<String>> {
+        Ok(self
+            .tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == c)
+            .map(|(_, v)| v.clone()))
     }
-    async fn set_token(&self, _c: &str, _t: &str) -> Result<()> {
+    async fn set_token(&self, c: &str, t: &str) -> Result<()> {
+        let mut tokens = self.tokens.lock().unwrap();
+        match tokens.iter_mut().find(|(k, _)| k == c) {
+            Some(slot) => slot.1 = t.to_string(),
+            None => tokens.push((c.to_string(), t.to_string())),
+        }
         Ok(())
     }
     async fn link_by_href(&self, _c: &str, href: &str) -> Result<Option<Link>> {
@@ -346,4 +358,267 @@ async fn an_object_with_no_event_in_it_is_skipped_not_fatal() {
 #[tokio::test]
 async fn an_error_type_exists_for_a_link_that_lost_its_page() {
     let _ = Error::Storage("x".into());
+}
+
+// ---------------------------------------------------------------------------
+// The other direction. Notion is the input, the calendar is written through
+// HTTP like any other client, and the loop has to stop itself.
+// ---------------------------------------------------------------------------
+
+use notion_bridge::bridge::{pull_from_notion, NOTION_CURSOR};
+use notion_bridge::ports::Calendar;
+
+#[derive(Default)]
+struct FakeCalendar {
+    objects: Mutex<Vec<(String, String, String)>>, // href, ics, etag
+    puts: Mutex<Vec<(String, Option<String>)>>,    // href, if_match
+}
+
+#[async_trait]
+impl Calendar for FakeCalendar {
+    async fn sync(&self, _c: &str, _t: Option<&str>) -> Result<SyncBatch> {
+        unreachable!()
+    }
+    async fn get(&self, href: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(h, _, _)| h == href)
+            .map(|(_, i, e)| (i.clone(), e.clone())))
+    }
+    async fn put(&self, href: &str, ics: &str, if_match: Option<&str>) -> Result<String> {
+        self.puts
+            .lock()
+            .unwrap()
+            .push((href.to_string(), if_match.map(str::to_string)));
+        let etag = format!("\"{}\"", ics.len());
+        let mut objects = self.objects.lock().unwrap();
+        match objects.iter_mut().find(|(h, _, _)| h == href) {
+            Some(slot) => *slot = (href.into(), ics.into(), etag.clone()),
+            None => objects.push((href.into(), ics.into(), etag.clone())),
+        }
+        Ok(etag)
+    }
+    async fn delete(&self, _href: &str, _if_match: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct NotionPages {
+    pages: Mutex<Vec<(String, EventFields, DateTime<Utc>)>>,
+}
+
+#[async_trait]
+impl Notion for NotionPages {
+    async fn ensure_target(&self, _p: &str) -> Result<NotionTarget> {
+        Ok(target())
+    }
+    async fn find_by_uid(&self, _t: &NotionTarget, _uid: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn create_page(&self, _t: &NotionTarget, _f: &EventFields) -> Result<String> {
+        unreachable!()
+    }
+    async fn update_page(&self, _t: &NotionTarget, _p: &str, _f: &EventFields) -> Result<()> {
+        Ok(())
+    }
+    async fn archive_page(&self, _p: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn changed_since(
+        &self,
+        _t: &NotionTarget,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<(String, EventFields, DateTime<Utc>)>> {
+        Ok(self
+            .pages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, edited)| since.is_none_or(|s| *edited > s))
+            .cloned()
+            .collect())
+    }
+}
+
+fn fields(uid: &str, summary: &str) -> EventFields {
+    EventFields {
+        uid: uid.into(),
+        summary: summary.into(),
+        description: String::new(),
+        location: String::new(),
+        start: DateTime::parse_from_rfc3339("2026-01-05T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc),
+        end: Some(
+            DateTime::parse_from_rfc3339("2026-01-05T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        ),
+        all_day: false,
+    }
+}
+
+fn at(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+#[tokio::test]
+async fn a_page_with_no_event_yet_creates_one_on_the_calendar() {
+    let (notion, cal, store, t) = (
+        NotionPages::default(),
+        FakeCalendar::default(),
+        FakeStore::default(),
+        target(),
+    );
+    notion.pages.lock().unwrap().push((
+        "page-1".into(),
+        fields("notion-abc@notion-bridge", "From Notion"),
+        at("2026-01-02T10:00:00Z"),
+    ));
+
+    pull_from_notion(&notion, &cal, &store, CAL, &t)
+        .await
+        .unwrap();
+
+    let puts = cal.puts.lock().unwrap().clone();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    // No If-Match on a create: `If-None-Match: *` is what the client sends,
+    // and the href is derived from the UID so a retry is the same request.
+    assert_eq!(
+        puts[0].0,
+        "/calendars/alice/work/notion-abc@notion-bridge.ics"
+    );
+    assert_eq!(puts[0].1, None);
+    let (ics, _) = cal.get(&puts[0].0).await.unwrap().unwrap();
+    assert!(ics.contains("SUMMARY:From Notion"), "{ics}");
+
+    // The watermark is Notion's own value, never this machine's clock.
+    assert_eq!(
+        store.token(NOTION_CURSOR).await.unwrap().as_deref(),
+        Some("2026-01-02T10:00:00+00:00")
+    );
+}
+
+#[tokio::test]
+async fn the_same_edit_seen_twice_is_applied_once() {
+    // The overlap window deliberately re-asks, because the docs do not say
+    // whether `after` includes the boundary. Re-reading must be free.
+    let (notion, cal, store, t) = (
+        NotionPages::default(),
+        FakeCalendar::default(),
+        FakeStore::default(),
+        target(),
+    );
+    notion.pages.lock().unwrap().push((
+        "page-1".into(),
+        fields("notion-abc@notion-bridge", "From Notion"),
+        at("2026-01-02T10:00:00Z"),
+    ));
+
+    pull_from_notion(&notion, &cal, &store, CAL, &t)
+        .await
+        .unwrap();
+    pull_from_notion(&notion, &cal, &store, CAL, &t)
+        .await
+        .unwrap();
+
+    assert_eq!(cal.puts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_edit_that_changes_nothing_is_not_written_back() {
+    // The echo guard for this direction, and it needs no bookkeeping. If the
+    // calendar already says exactly this, the change came from the calendar.
+    // Writing anyway would mint a new ETag, which the next sync would report
+    // as a change, which would be pushed to Notion -- and round it goes.
+    let (notion, cal, store, t) = (
+        NotionPages::default(),
+        FakeCalendar::default(),
+        FakeStore::default(),
+        target(),
+    );
+    let f = fields("notion-abc@notion-bridge", "Already there");
+    notion
+        .pages
+        .lock()
+        .unwrap()
+        .push(("page-1".into(), f.clone(), at("2026-01-02T10:00:00Z")));
+
+    pull_from_notion(&notion, &cal, &store, CAL, &t)
+        .await
+        .unwrap();
+    assert_eq!(cal.puts.lock().unwrap().len(), 1);
+
+    // Same content, later edit stamp: Notion was touched but nothing moved.
+    notion.pages.lock().unwrap()[0].2 = at("2026-01-02T11:00:00Z");
+    pull_from_notion(&notion, &cal, &store, CAL, &t)
+        .await
+        .unwrap();
+    assert_eq!(
+        cal.puts.lock().unwrap().len(),
+        1,
+        "an unchanged event must not be rewritten"
+    );
+}
+
+#[tokio::test]
+async fn an_existing_event_is_rewritten_in_place_and_keeps_its_rule() {
+    // The reason this direction edits the stored text rather than rebuilding
+    // it: Notion holds five fields, and the event holds more than five.
+    let (notion, cal, store, t) = (
+        NotionPages::default(),
+        FakeCalendar::default(),
+        FakeStore::default(),
+        target(),
+    );
+    let uid = "notion-abc@notion-bridge";
+    let original = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+DTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\n\
+RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:Old title\r\nX-MINE:keep\r\n\
+BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let href = format!("{CAL}{uid}.ics");
+    cal.objects
+        .lock()
+        .unwrap()
+        .push((href.clone(), original, "\"old\"".into()));
+    store
+        .put_link(&Link {
+            calendar_uri: CAL.into(),
+            href: href.clone(),
+            uid: uid.into(),
+            notion_page_id: Some("page-1".into()),
+            state: LinkState::Linked,
+            etag_we_wrote: None,
+            notion_edited: None,
+        })
+        .await
+        .unwrap();
+    notion.pages.lock().unwrap().push((
+        "page-1".into(),
+        fields(uid, "New title"),
+        at("2026-01-02T10:00:00Z"),
+    ));
+
+    pull_from_notion(&notion, &cal, &store, CAL, &t)
+        .await
+        .unwrap();
+
+    let (ics, _) = cal.get(&href).await.unwrap().unwrap();
+    assert!(ics.contains("SUMMARY:New title"), "{ics}");
+    for kept in ["RRULE:FREQ=WEEKLY;COUNT=4", "X-MINE:keep", "TRIGGER:-PT15M"] {
+        assert!(ics.contains(kept), "lost {kept}:\n{ics}");
+    }
+    // Written conditionally, against the tag that was read.
+    assert_eq!(
+        cal.puts.lock().unwrap()[0].1.as_deref(),
+        Some("\"old\""),
+        "an update must not overwrite blind"
+    );
 }

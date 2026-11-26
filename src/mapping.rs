@@ -29,6 +29,29 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 ///
 /// `None` when the object has no event in it, no UID to key on, or no
 /// DTSTART to place it by -- none of which Notion can hold a row for.
+/// The smallest object `apply_fields_to_ics` can fill in.
+///
+/// There is no second writer here on purpose: creating an event is "make an
+/// empty one, then apply the fields", which is the same code path an edit
+/// takes. A separate builder would be a second place for the escaping and
+/// the date forms to be got wrong, and the two would drift.
+pub fn skeleton(uid: &str, dtstamp: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//notion-bridge//EN\r\n\
+BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:{dtstamp}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+/// The UID for an event that started life in Notion.
+///
+/// Derived from the page id rather than random, and that is the whole point:
+/// a retry computes the same UID, which names the same resource, so creating
+/// it twice is the same request twice rather than two events. The page id is
+/// the only identifier that exists before the calendar object does.
+pub fn uid_for_page(page_id: &str) -> String {
+    format!("notion-{}@notion-bridge", page_id.replace('-', ""))
+}
+
 pub fn fields_from_ics(ics: &str) -> Option<EventFields> {
     let event = ical::parse(ics)?;
     if event.uid.is_empty() {

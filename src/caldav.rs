@@ -165,6 +165,38 @@ impl Calendar for CaldavClient {
         parse_sync_multistatus(&text)
     }
 
+    async fn get(&self, href: &str) -> Result<Option<(String, String)>> {
+        let response = self
+            .http
+            .get(self.url(href))
+            .headers(self.headers())
+            .send()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(classify(status, &body));
+        }
+        let body = response
+            .text()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?;
+        // No tag means no safe way to write it back: a PUT without If-Match
+        // overwrites whatever arrived in the meantime.
+        let etag = etag.ok_or_else(|| Error::Protocol(format!("no ETag on GET {href}")))?;
+        Ok(Some((body, etag)))
+    }
+
     async fn put(&self, href: &str, ics: &str, if_match: Option<&str>) -> Result<String> {
         let mut headers = self.headers();
         headers.insert(

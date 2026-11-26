@@ -30,6 +30,11 @@ pub enum Error {
 pub trait Calendar: Send + Sync {
     /// `None` token means "I have nothing": the whole collection comes back.
     async fn sync(&self, collection: &str, token: Option<&str>) -> Result<SyncBatch>;
+    /// The object as it stands, with its tag. Rewriting an event means
+    /// editing the text the calendar already holds -- rebuilding it from the
+    /// handful of fields Notion keeps would drop the recurrence rule, the
+    /// alarms and every X- property the writing client put there.
+    async fn get(&self, href: &str) -> Result<Option<(String, String)>>;
     /// Writes an object. `if_match` carries the tag the caller believes is
     /// current; `None` means "create only if absent".
     async fn put(&self, href: &str, ics: &str, if_match: Option<&str>) -> Result<String>;

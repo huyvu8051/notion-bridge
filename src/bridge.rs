@@ -189,3 +189,158 @@ pub async fn push_to_calendar(
     let _ = calendar_uri;
     Ok(())
 }
+
+/// The key the watermark is stored under.
+///
+/// It shares the cursor table with the calendar's sync token rather than
+/// getting one of its own: both answer "how far has this direction got?",
+/// and the only difference is that one value is a token the server issued
+/// and the other is a timestamp Notion issued.
+pub const NOTION_CURSOR: &str = "notion:last-edited";
+
+/// How far back to re-ask.
+///
+/// The docs say the comparison is made to millisecond precision but do not
+/// say whether `after` includes the boundary. Rather than depend on the
+/// answer, the window is walked back a little and the overlap is absorbed by
+/// the work being idempotent. Re-reading a page costs a request; missing one
+/// is a change that never arrives and never shows up as an error.
+pub const OVERLAP: chrono::Duration = chrono::Duration::seconds(5);
+
+/// One pass of the Notion-to-calendar direction.
+pub async fn pull_from_notion(
+    notion: &dyn Notion,
+    calendar: &dyn Calendar,
+    store: &dyn Store,
+    calendar_uri: &str,
+    target: &NotionTarget,
+) -> Result<()> {
+    let since = store
+        .token(NOTION_CURSOR)
+        .await?
+        .filter(|s| !s.is_empty())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+
+    let pages = notion
+        .changed_since(target, since.map(|t| t - OVERLAP))
+        .await?;
+
+    let mut newest = since;
+    for (page_id, fields, edited) in pages {
+        apply_notion_page(calendar, store, calendar_uri, &page_id, &fields, edited).await?;
+        newest = Some(match newest {
+            Some(n) if n >= edited => n,
+            _ => edited,
+        });
+    }
+
+    // Stored last, and stored as Notion's own value rather than this
+    // machine's clock. A watermark taken from the local clock loses every
+    // page edited inside the skew, silently and permanently.
+    if let Some(mark) = newest {
+        store.set_token(NOTION_CURSOR, &mark.to_rfc3339()).await?;
+    }
+    Ok(())
+}
+
+async fn apply_notion_page(
+    calendar: &dyn Calendar,
+    store: &dyn Store,
+    calendar_uri: &str,
+    page_id: &str,
+    fields: &crate::types::EventFields,
+    edited: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let link = store.link_by_uid(calendar_uri, &fields.uid).await?;
+
+    // The overlap window hands back pages that were already applied. This is
+    // not the echo guard -- it is the guard against re-reading the same edit
+    // -- and it only has to be cheap.
+    if link.as_ref().and_then(|l| l.notion_edited) == Some(edited) {
+        return Ok(());
+    }
+
+    let (href, current) = match &link {
+        Some(l) => (l.href.clone(), calendar.get(&l.href).await?),
+        None => {
+            let href = format!(
+                "{}{}.ics",
+                if calendar_uri.ends_with('/') {
+                    calendar_uri.to_string()
+                } else {
+                    format!("{calendar_uri}/")
+                },
+                fields.uid
+            );
+            let current = calendar.get(&href).await?;
+            (href, current)
+        }
+    };
+
+    let (base, if_match) = match &current {
+        Some((ics, etag)) => (ics.clone(), Some(etag.clone())),
+        // Nothing there: build the smallest object the rewriter can fill in,
+        // rather than a second serialiser that would drift from the first.
+        None => (
+            crate::mapping::skeleton(
+                &fields.uid,
+                &chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string(),
+            ),
+            None,
+        ),
+    };
+
+    let Some(updated) = crate::mapping::apply_fields_to_ics(&base, fields) else {
+        tracing::warn!(href, "cannot rewrite this object; leaving it alone");
+        return Ok(());
+    };
+
+    // The echo guard for this direction, and it needs no bookkeeping: if the
+    // calendar already says exactly this, the change came from the calendar
+    // in the first place. caldav-rs derives its tag from the content, so not
+    // writing means no new tag, which means nothing to echo back.
+    if Some(&updated) == current.as_ref().map(|(ics, _)| ics) {
+        store_edited(store, calendar_uri, &href, page_id, fields, edited, None).await?;
+        return Ok(());
+    }
+
+    let new_etag = calendar.put(&href, &updated, if_match.as_deref()).await?;
+    store_edited(
+        store,
+        calendar_uri,
+        &href,
+        page_id,
+        fields,
+        edited,
+        Some(new_etag),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_edited(
+    store: &dyn Store,
+    calendar_uri: &str,
+    href: &str,
+    page_id: &str,
+    fields: &crate::types::EventFields,
+    edited: chrono::DateTime<chrono::Utc>,
+    wrote: Option<String>,
+) -> Result<()> {
+    let existing = store.link_by_href(calendar_uri, href).await?;
+    store
+        .put_link(&Link {
+            calendar_uri: calendar_uri.to_string(),
+            href: href.to_string(),
+            uid: fields.uid.clone(),
+            notion_page_id: Some(page_id.to_string()),
+            state: LinkState::Linked,
+            // Only replaced when something was actually written. Clearing it
+            // on a no-op would throw away the tag the other direction needs
+            // to recognise its own echo.
+            etag_we_wrote: wrote.or(existing.as_ref().and_then(|l| l.etag_we_wrote.clone())),
+            notion_edited: Some(edited),
+        })
+        .await
+}

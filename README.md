@@ -120,6 +120,33 @@ against. Implemented against it so far:
 - `src/bridge.rs` -- the join: a change becomes a page, a deletion becomes an
   archive, and the echo is dropped.
 
-What is left is the Notion-to-calendar direction: polling `last_edited_time`
-and writing the result back through `push_to_calendar`, which exists and is
-unused.
+Both directions run. What is left is deployment, and a decision about
+whether 30 seconds of latency is worth a webhook.
+
+## Why the Notion side polls
+
+The calendar tells you what changed: you hand back a token and the server
+answers "these, and here is your next token". Notion has no such thing. It
+answers one question -- "which pages were edited after this timestamp?" -- so
+the bridge keeps a watermark instead of a token.
+
+That makes three things harder, and all three are in `pull_from_notion`:
+
+- **The watermark is Notion's own value**, never this machine's clock. A
+  local timestamp loses every page edited inside the clock skew, silently and
+  permanently.
+- **The window is walked back a few seconds before asking.** The docs say the
+  comparison is made to millisecond precision but never say whether `after`
+  includes the boundary, so rather than depend on the answer the overlap is
+  absorbed by the work being idempotent. Re-reading a page costs a request;
+  missing one is a change that never arrives and never surfaces as an error.
+- **The echo comes back the other way too.** Writing a page changes its
+  `last_edited_time`, so the next pass sees it. The guard needs no
+  bookkeeping: if rewriting produces text the calendar already holds, nothing
+  is written, so no new ETag is minted and there is nothing to echo.
+
+Notion does have webhooks. They are not a replacement for this loop, for one
+reason that outweighs the latency: nothing in the docs promises delivery or
+retries, and the bridge is not running during a redeploy. A change delivered
+then is simply gone, with nothing to detect it by. A webhook is worth adding
+later as a knock on the door -- "run a pass now" -- never as the only path.
