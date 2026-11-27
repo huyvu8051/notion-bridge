@@ -151,8 +151,9 @@ pub async fn ensure_target(
     store: &dyn Store,
     calendar_uri: &str,
     parent_page_id: &str,
+    database_id: Option<&str>,
 ) -> Result<NotionTarget> {
-    let target = notion.ensure_target(parent_page_id).await?;
+    let target = notion.ensure_target(parent_page_id, database_id).await?;
     store.set_target(calendar_uri, &target).await?;
     Ok(target)
 }

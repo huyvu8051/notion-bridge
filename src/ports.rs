@@ -45,7 +45,19 @@ pub trait Calendar: Send + Sync {
 pub trait Notion: Send + Sync {
     /// Creates the database from the template if it is missing, and puts back
     /// any property that has been deleted since. Returns the ids to use.
-    async fn ensure_target(&self, parent_page_id: &str) -> Result<NotionTarget>;
+    /// Resolves the Notion side.
+    ///
+    /// `database_id` names a database that already exists -- the one Notion
+    /// duplicated into the workspace during consent -- and when it is given,
+    /// nothing is created and nothing is searched for by title. Searching by
+    /// title is the step that could pick the wrong database once a workspace
+    /// holds two of them, which it does the moment somebody links a second
+    /// calendar.
+    async fn ensure_target(
+        &self,
+        parent_page_id: &str,
+        database_id: Option<&str>,
+    ) -> Result<NotionTarget>;
     /// The page carrying this UID, if Notion already has one. This is the
     /// only way to make creation idempotent: the API has no request key, so
     /// the UID stored on the page becomes one.

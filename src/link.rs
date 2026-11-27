@@ -14,7 +14,17 @@ pub struct Link {
     /// process: with OAuth, each account grants its own.
     pub notion_token: String,
     /// The page the Notion database is created under, if it does not exist.
+    ///
+    /// Empty when `notion_database_id` is set: a database Notion duplicated
+    /// during consent already exists and has no page of ours above it.
     pub notion_parent_page: String,
+    /// The database Notion duplicated into the workspace, when the portal
+    /// recorded one.
+    ///
+    /// Present means "this one, by id" -- no creating, and no searching by
+    /// title, which is the part that could pick the wrong database once a
+    /// workspace holds two.
+    pub notion_database_id: Option<String>,
 }
 
 impl Link {
@@ -39,7 +49,7 @@ impl Link {
 pub async fn from_portal(pool: &sqlx::PgPool, caldav_base_url: &str) -> Result<Vec<Link>> {
     use sqlx::Row;
     let rows = sqlx::query(
-        "SELECT l.caldav_calendar_uri, l.notion_parent_page,
+        "SELECT l.caldav_calendar_uri, l.notion_parent_page, l.notion_database_id,
                 a.caldav_username, a.caldav_password,
                 c.access_token
          FROM calendar_link l
@@ -64,7 +74,10 @@ pub async fn from_portal(pool: &sqlx::PgPool, caldav_base_url: &str) -> Result<V
                 collection: r.get("caldav_calendar_uri"),
             },
             notion_token: r.get("access_token"),
-            notion_parent_page: r.get("notion_parent_page"),
+            notion_parent_page: r
+                .get::<Option<String>, _>("notion_parent_page")
+                .unwrap_or_default(),
+            notion_database_id: r.get("notion_database_id"),
         })
         .collect())
 }
@@ -89,5 +102,6 @@ pub fn from_env() -> Result<Vec<Link>> {
         calendar,
         notion_token,
         notion_parent_page,
+        notion_database_id: None,
     }])
 }

@@ -371,6 +371,24 @@ impl<H: Http> NotionClient<H> {
     }
 
     /// `GET /v1/data_sources/{id}`, returning its property schema.
+    /// The first data source of a database.
+    ///
+    /// Databases gained data sources in API version 2025-09-03, and a
+    /// duplicated database has exactly one. Taking the first is correct here
+    /// and would not be for a database somebody had added sources to by hand
+    /// -- which the template cannot have, being a copy of ours.
+    async fn first_data_source(&self, database_id: &str) -> Result<String> {
+        let v = self
+            .json(Request::get(format!("/v1/databases/{database_id}")))
+            .await?;
+        v.pointer("/data_sources/0/id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::Protocol(format!("database {database_id}: no data_sources[0].id"))
+            })
+    }
+
     async fn fetch_schema(&self, ds_id: &str) -> Result<Option<Map<String, Value>>> {
         let Some(v) = self
             .json_opt(Request::get(format!("/v1/data_sources/{ds_id}")))
@@ -508,7 +526,25 @@ impl<H: Http> NotionClient<H> {
 
 #[async_trait]
 impl<H: Http> Notion for NotionClient<H> {
-    async fn ensure_target(&self, parent_page_id: &str) -> Result<NotionTarget> {
+    async fn ensure_target(
+        &self,
+        parent_page_id: &str,
+        database_id: Option<&str>,
+    ) -> Result<NotionTarget> {
+        // 0. A database the portal already knows about, by id.
+        //
+        // Ahead of the remembered data source on purpose: the link is the
+        // authority on which database this calendar belongs to, and a stale
+        // `known` from an earlier binding would otherwise win.
+        if let Some(db_id) = database_id {
+            let ds_id = self.first_data_source(db_id).await?;
+            if let Some(props) = self.fetch_schema(&ds_id).await? {
+                return self.reconcile(&ds_id, props).await;
+            }
+            return Err(Error::Protocol(format!(
+                "database {db_id} has no readable data source"
+            )));
+        }
         // 1. The id the store remembers, if there is one.
         if let Some(known) = &self.known {
             if let Some(props) = self.fetch_schema(&known.data_source_id).await? {
@@ -1056,6 +1092,80 @@ mod tests {
 
     // -- ensure_target -----------------------------------------------------
 
+    /// A link that names a database binds to it, without searching.
+    ///
+    /// Searching by title is right for a cold start under a known parent page
+    /// and wrong once a workspace holds two databases called
+    /// "notion-bridge calendar" -- which it does the moment somebody links a
+    /// second calendar, since every duplicate of the template carries that
+    /// name. The id is the only thing that tells them apart, and the fake
+    /// panics on `/v1/search` so a regression cannot pass quietly.
+    #[tokio::test]
+    async fn a_named_database_is_bound_by_id_and_never_searched_for() {
+        let http = Fake::new(|req| match (req.method, req.path.as_str()) {
+            (Method::Get, "/v1/databases/db_dup") => ok(json!({
+                "object": "database",
+                "id": "db_dup",
+                "data_sources": [{ "id": "ds_dup", "name": "notion-bridge calendar" }],
+            })),
+            (Method::Get, "/v1/data_sources/ds_dup") => ok(json!({
+                "object": "data_source",
+                "id": "ds_dup",
+                "properties": {
+                    "Name": prop("title", "Name", "title"),
+                    "Date": prop("dAtE", "Date", "date"),
+                    "Notes": prop("nOtE", "Notes", "rich_text"),
+                    "Location": prop("lOcA", "Location", "rich_text"),
+                    "CalDAV UID": prop("uUiD", "CalDAV UID", "rich_text"),
+                },
+            })),
+            other => panic!("unexpected request {other:?}"),
+        });
+
+        let client = NotionClient::with_http(http.clone(), None);
+        let target = client
+            .ensure_target("a-parent-that-must-not-be-used", Some("db_dup"))
+            .await
+            .unwrap();
+
+        assert_eq!(target.data_source_id, "ds_dup");
+        assert_eq!(target.prop_uid, "uUiD");
+    }
+
+    /// And a stale remembered target does not win over the link's id.
+    ///
+    /// `known` is what this process last saw; the link is what the portal
+    /// says this calendar *is*. Letting the first win would quietly keep a
+    /// calendar bound to a database it was moved off.
+    #[tokio::test]
+    async fn a_named_database_outranks_a_remembered_one() {
+        let http = Fake::new(|req| match (req.method, req.path.as_str()) {
+            (Method::Get, "/v1/databases/db_dup") => ok(json!({
+                "object": "database",
+                "data_sources": [{ "id": "ds_dup", "name": "notion-bridge calendar" }],
+            })),
+            (Method::Get, "/v1/data_sources/ds_dup") => ok(json!({
+                "object": "data_source",
+                "properties": {
+                    "Name": prop("title", "Name", "title"),
+                    "Date": prop("dAtE", "Date", "date"),
+                    "Notes": prop("nOtE", "Notes", "rich_text"),
+                    "Location": prop("lOcA", "Location", "rich_text"),
+                    "CalDAV UID": prop("uUiD", "CalDAV UID", "rich_text"),
+                },
+            })),
+            other => panic!("unexpected request {other:?}"),
+        });
+
+        // `known` points at ds_1, which the fake refuses to serve.
+        let client = NotionClient::with_http(http.clone(), Some(known_target()));
+        let target = client
+            .ensure_target("unused", Some("db_dup"))
+            .await
+            .unwrap();
+        assert_eq!(target.data_source_id, "ds_dup");
+    }
+
     #[tokio::test]
     async fn ensure_target_creates_the_database_when_it_is_absent() {
         let http = Fake::new(|req| match (req.method, req.path.as_str()) {
@@ -1080,7 +1190,7 @@ mod tests {
         });
 
         let client = NotionClient::with_http(http.clone(), None);
-        let target = client.ensure_target("parent-page-id").await.unwrap();
+        let target = client.ensure_target("parent-page-id", None).await.unwrap();
 
         let create = http.only(Method::Post, "/v1/databases");
         let body = create.body.unwrap();
@@ -1145,7 +1255,7 @@ mod tests {
 
         let client = NotionClient::with_http(http.clone(), None);
         let target = client
-            .ensure_target("aaaaaaaabbbbccccddddeeeeeeeeeeee")
+            .ensure_target("aaaaaaaabbbbccccddddeeeeeeeeeeee", None)
             .await
             .unwrap();
 
@@ -1175,7 +1285,7 @@ mod tests {
         });
 
         let client = NotionClient::with_http(http.clone(), Some(known_target()));
-        let target = client.ensure_target("parent-page-id").await.unwrap();
+        let target = client.ensure_target("parent-page-id", None).await.unwrap();
 
         // Nothing was created and nothing was patched: a rename is not damage.
         assert_eq!(http.count(Method::Post, "/v1/databases"), 0);
@@ -1204,7 +1314,7 @@ mod tests {
         });
 
         let client = NotionClient::with_http(http.clone(), Some(known_target()));
-        let target = client.ensure_target("parent-page-id").await.unwrap();
+        let target = client.ensure_target("parent-page-id", None).await.unwrap();
 
         let patch = http.only(Method::Patch, "/v1/data_sources/ds_1");
         let props = patch.body.unwrap()["properties"].clone();
@@ -1241,7 +1351,7 @@ mod tests {
         });
 
         let client = NotionClient::with_http(http.clone(), Some(known_target()));
-        let target = client.ensure_target("parent-page-id").await.unwrap();
+        let target = client.ensure_target("parent-page-id", None).await.unwrap();
 
         assert_ne!(
             target.prop_notes, "th3rs",
@@ -1275,7 +1385,7 @@ mod tests {
         });
 
         let client = NotionClient::with_http(http.clone(), Some(known_target()));
-        let target = client.ensure_target("parent-page-id").await.unwrap();
+        let target = client.ensure_target("parent-page-id", None).await.unwrap();
         assert_eq!(target.data_source_id, "ds_2");
         assert_eq!(target.prop_uid, "u2");
     }

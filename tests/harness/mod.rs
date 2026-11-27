@@ -467,7 +467,7 @@ impl Harness {
         let http =
             ReqwestHttp::with_base("test-token", &mock.base_url()).expect("the transport builds");
         let notion = NotionClient::with_http(http, None);
-        let target = bridge::ensure_target(&notion, &db.store, &collection, PARENT_PAGE)
+        let target = bridge::ensure_target(&notion, &db.store, &collection, PARENT_PAGE, None)
             .await
             .expect("the database is created from the template");
 

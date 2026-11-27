@@ -29,7 +29,11 @@ struct FakeNotion {
 
 #[async_trait]
 impl Notion for FakeNotion {
-    async fn ensure_target(&self, _parent: &str) -> Result<NotionTarget> {
+    async fn ensure_target(
+        &self,
+        _parent: &str,
+        _database_id: Option<&str>,
+    ) -> Result<NotionTarget> {
         unreachable!("not part of these tests")
     }
     async fn find_by_uid(&self, _t: &NotionTarget, uid: &str) -> Result<Option<String>> {
@@ -413,7 +417,7 @@ struct NotionPages {
 
 #[async_trait]
 impl Notion for NotionPages {
-    async fn ensure_target(&self, _p: &str) -> Result<NotionTarget> {
+    async fn ensure_target(&self, _p: &str, _database_id: Option<&str>) -> Result<NotionTarget> {
         Ok(target())
     }
     async fn find_by_uid(&self, _t: &NotionTarget, _uid: &str) -> Result<Option<String>> {

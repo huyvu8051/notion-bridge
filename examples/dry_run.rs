@@ -19,7 +19,11 @@ struct LoggingNotion;
 
 #[async_trait]
 impl Notion for LoggingNotion {
-    async fn ensure_target(&self, _parent: &str) -> Result<NotionTarget> {
+    async fn ensure_target(
+        &self,
+        _parent: &str,
+        _database_id: Option<&str>,
+    ) -> Result<NotionTarget> {
         Ok(NotionTarget {
             data_source_id: "dry-run".into(),
             prop_title: "t".into(),
@@ -67,7 +71,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let collection = config.collection.clone();
     let calendar = CaldavClient::new(config)?;
     let notion = LoggingNotion;
-    let target = notion.ensure_target("dry-run").await?;
+    let target = notion.ensure_target("dry-run", None).await?;
 
     let before = store.token(&collection).await?;
     println!("token before: {before:?}");

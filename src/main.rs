@@ -194,8 +194,14 @@ async fn run_link_inner(
     // thing there is to match on, and that is the one case where it is used.
     let known = store.target(calendar_uri).await?;
     let notion = NotionClient::with_token(&link.notion_token, known)?;
-    let target =
-        bridge::ensure_target(&notion, &store, calendar_uri, &link.notion_parent_page).await?;
+    let target = bridge::ensure_target(
+        &notion,
+        &store,
+        calendar_uri,
+        &link.notion_parent_page,
+        link.notion_database_id.as_deref(),
+    )
+    .await?;
     tracing::info!(
         calendar = %calendar_uri,
         data_source = %target.data_source_id,
