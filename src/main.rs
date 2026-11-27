@@ -51,7 +51,19 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let caldav_base = std::env::var("CALDAV_BASE_URL").unwrap_or_default();
 
     let links = match &portal {
-        Some(pool) => notion_bridge::link::from_portal(pool, &caldav_base).await?,
+        // Not fatal, and this took a crash loop to get right. The supervisor
+        // already treats a failed re-read as "keep going and try again in a
+        // minute"; startup was the one place that still treated it as a
+        // reason to exit. So the bridge died repeatedly because a *different*
+        // service had not run its migration yet -- a dependency on the
+        // portal's startup order that nothing in either service declares.
+        Some(pool) => match notion_bridge::link::from_portal(pool, &caldav_base).await {
+            Ok(links) => links,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read links at startup; retrying");
+                Vec::new()
+            }
+        },
         None => notion_bridge::link::from_env()?,
     };
     if links.is_empty() && portal.is_none() {
