@@ -279,6 +279,14 @@ async fn pull_pass(
             .changed_since(target, since.map(|t| t - OVERLAP))
             .await?;
 
+        let ctx = Pull {
+            notion,
+            target,
+            calendar,
+            store,
+            calendar_uri,
+        };
+
         let mut newest = since;
         for (page_id, fields, edited) in pages {
             // Only a page that actually moved something counts. A pass that
@@ -286,17 +294,7 @@ async fn pull_pass(
             // applied no changes, and calling that "15 changes applied" would
             // make an idle bridge look permanently busy -- which is the exact
             // reading this instrumentation exists to make impossible.
-            if apply_notion_page(
-                notion,
-                target,
-                calendar,
-                store,
-                calendar_uri,
-                &page_id,
-                &fields,
-                edited,
-            )
-            .await?
+            if apply_notion_page(&ctx, &page_id, &fields, edited).await?
             {
                 applied += 1;
             }
@@ -328,16 +326,38 @@ async fn pull_pass(
 
 /// `Ok(true)` when this page caused a write to the calendar, `Ok(false)` when
 /// it was recognised as already applied or as the calendar's own echo.
+/// The context a pull pass carries from end to end. Grouped into a struct
+/// rather than passed as five parameters because `apply_notion_page` was then
+/// at eight arguments, one over clippy's threshold, and `-D warnings` turned
+/// that into a failing build -- which skipped `Build & Push`, which is why
+/// the bridge's running image had no OpenTelemetry in it at all.
+///
+/// Grouping is the right shape regardless: every field here becomes per-link
+/// once the bridge serves more than one Notion database, so they will travel
+/// together anyway.
+struct Pull<'a> {
+    notion: &'a dyn Notion,
+    target: &'a NotionTarget,
+    calendar: &'a dyn Calendar,
+    store: &'a dyn Store,
+    calendar_uri: &'a str,
+}
+
 async fn apply_notion_page(
-    notion: &dyn Notion,
-    target: &NotionTarget,
-    calendar: &dyn Calendar,
-    store: &dyn Store,
-    calendar_uri: &str,
+    ctx: &Pull<'_>,
     page_id: &str,
     fields: &crate::types::EventFields,
     edited: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
+    // Destructured here so the body below reads exactly as it did when these
+    // were five separate parameters.
+    let Pull {
+        notion,
+        target,
+        calendar,
+        store,
+        calendar_uri,
+    } = *ctx;
     // A page authored in Notion has no UID yet -- the column is only filled
     // by events that arrived from the calendar. Minting one here is what
     // makes this direction work at all; without it `apply_fields_to_ics`
