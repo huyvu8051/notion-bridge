@@ -34,9 +34,34 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let database_url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
     let store = PgStore::connect(&database_url).await?;
 
-    let links = notion_bridge::link::from_env()?;
-    if links.is_empty() {
+    // Two configuration sources, and which one is in use is a deployment
+    // decision rather than a fallback chain: with PORTAL_DATABASE_URL the
+    // links come from what people have linked in the portal, without it from
+    // the environment, which is what the bridge has always done and what the
+    // current deployment still uses.
+    let portal = match std::env::var("PORTAL_DATABASE_URL") {
+        Ok(url) if !url.is_empty() => Some(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect(&url)
+                .await?,
+        ),
+        _ => None,
+    };
+    let caldav_base = std::env::var("CALDAV_BASE_URL").unwrap_or_default();
+
+    let links = match &portal {
+        Some(pool) => notion_bridge::link::from_portal(pool, &caldav_base).await?,
+        None => notion_bridge::link::from_env()?,
+    };
+    if links.is_empty() && portal.is_none() {
         return Err("no links configured; there is nothing to sync".into());
+    }
+    if links.is_empty() {
+        // Not an error with the portal as the source: an account that has
+        // linked nothing yet is the normal first state, and exiting would
+        // crash-loop a perfectly healthy deployment until someone used it.
+        tracing::info!("no links yet; waiting for the portal");
     }
 
     // Migration 0002 cannot fill in which calendar the old singleton row
@@ -52,20 +77,72 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut tasks = Vec::new();
-    for link in links {
-        tasks.push(tokio::spawn(run_link(link, store.clone())));
-    }
-
-    tracing::info!(links = tasks.len(), "watching");
+    tracing::info!(links = links.len(), "watching");
     tokio::select! {
-        _ = futures_util::future::join_all(&mut tasks) => {}
+        _ = supervise(links, portal, caldav_base, store.clone()) => {}
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
     }
-    for t in tasks {
-        t.abort();
-    }
     Ok(())
+}
+
+/// Keeps one task per link alive, and keeps the set of links current.
+///
+/// Re-reading matters more than it looks: without it, a calendar someone adds
+/// in the portal does nothing until a human restarts this process, and the
+/// portal would be a page that reports success and changes nothing. The same
+/// pass stops a link whose Notion grant has since been revoked -- `from_portal`
+/// filters those out, so it simply stops appearing.
+async fn supervise(
+    initial: Vec<Link>,
+    portal: Option<sqlx::PgPool>,
+    caldav_base: String,
+    store: PgStore,
+) {
+    use std::collections::HashMap;
+    let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut links = initial;
+
+    loop {
+        let wanted: std::collections::HashSet<String> =
+            links.iter().map(|l| l.calendar_uri().to_string()).collect();
+
+        for link in &links {
+            let uri = link.calendar_uri().to_string();
+            // `is_finished` and not just presence: a task that returned --
+            // because its link stopped with an error -- has to be started
+            // again, or one bad pass retires that calendar for good.
+            let dead = running.get(&uri).map(|h| h.is_finished()).unwrap_or(true);
+            if dead {
+                running.remove(&uri);
+                tracing::info!(calendar = %uri, "starting link");
+                running.insert(uri, tokio::spawn(run_link(link.clone(), store.clone())));
+            }
+        }
+
+        running.retain(|uri, handle| {
+            if wanted.contains(uri) {
+                true
+            } else {
+                tracing::info!(calendar = %uri, "link removed; stopping");
+                handle.abort();
+                false
+            }
+        });
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        if let Some(pool) = &portal {
+            match notion_bridge::link::from_portal(pool, &caldav_base).await {
+                Ok(fresh) => links = fresh,
+                // Kept running on the old set rather than torn down: the
+                // portal's database being briefly unreachable is not a reason
+                // to stop syncing calendars that are already working.
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not re-read links; keeping the current set")
+                }
+            }
+        }
+    }
 }
 
 /// Both directions for one link, forever.

@@ -25,6 +25,50 @@ impl Link {
     }
 }
 
+/// Every link the portal has recorded that is fit to sync.
+///
+/// The filtering is the interesting part, and each clause is a failure that
+/// would otherwise be silent:
+///
+/// - `token_invalid_since IS NULL` skips a connection Notion has refused.
+///   Retrying a revoked grant achieves nothing and buries the real errors
+///   under 401s; the portal already shows the user how to repair it.
+/// - the credential columns must both be present. An account that has
+///   signed in but never opened its page has no CalDAV password yet, so a
+///   link under it would authenticate as nobody and 401 every pass.
+pub async fn from_portal(pool: &sqlx::PgPool, caldav_base_url: &str) -> Result<Vec<Link>> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT l.caldav_calendar_uri, l.notion_parent_page,
+                a.caldav_username, a.caldav_password,
+                c.access_token
+         FROM calendar_link l
+         JOIN account a ON a.id = l.account_id
+         JOIN notion_connection c ON c.id = l.notion_connection_id
+         WHERE c.token_invalid_since IS NULL
+           AND a.caldav_username IS NOT NULL
+           AND a.caldav_password IS NOT NULL
+         ORDER BY l.created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Error::Storage(e.to_string()))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| Link {
+            calendar: CaldavConfig {
+                base_url: caldav_base_url.to_string(),
+                username: r.get("caldav_username"),
+                password: r.get("caldav_password"),
+                collection: r.get("caldav_calendar_uri"),
+            },
+            notion_token: r.get("access_token"),
+            notion_parent_page: r.get("notion_parent_page"),
+        })
+        .collect())
+}
+
 /// The single link the bridge has always run as, read from the environment.
 ///
 /// Kept because it is what the deployed bridge uses today, and changing the
