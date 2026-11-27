@@ -76,16 +76,29 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         tracing::info!("no links yet; waiting for the portal");
     }
 
-    // Migration 0002 cannot fill in which calendar the old singleton row
-    // belonged to, because that lived in an environment variable. Done once,
-    // and said out loud: a silent rewrite of a row that decides which Notion
-    // database a calendar writes into is not something to discover later.
-    if let Some(first) = links.first() {
-        if store.adopt_legacy_target(first.calendar_uri()).await? {
-            tracing::info!(
-                calendar = %first.calendar_uri(),
-                "adopted the pre-0002 notion_target row"
-            );
+    // Only when the links come from the environment, and that restriction is
+    // the whole point.
+    //
+    // Migration 0002 cannot fill in which calendar the pre-0002 singleton row
+    // belonged to, because that lived in `CALDAV_COLLECTION` -- so the
+    // backfill claims the unclaimed row for `links.first()`. That is correct
+    // when the links *are* the environment's, and actively wrong once they
+    // come from the portal: `first()` is then whichever calendar somebody
+    // happened to link first, and it would adopt an orphaned row pointing at
+    // an unrelated Notion database. A brand-new calendar silently bound to
+    // somebody's old data, with nothing to notice it by.
+    //
+    // Nearly happened: switching this deployment to PORTAL_DATABASE_URL left
+    // exactly such a row behind, and the next linked calendar would have
+    // taken it.
+    if portal.is_none() {
+        if let Some(first) = links.first() {
+            if store.adopt_legacy_target(first.calendar_uri()).await? {
+                tracing::info!(
+                    calendar = %first.calendar_uri(),
+                    "adopted the pre-0002 notion_target row"
+                );
+            }
         }
     }
 
