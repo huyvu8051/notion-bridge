@@ -50,6 +50,7 @@
 
 use opentelemetry::metrics::{Counter, Histogram};
 use opentelemetry::{global, KeyValue};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 
@@ -68,9 +69,23 @@ pub const NOTION_TO_CALENDAR: &str = "notion_to_calendar";
 /// age is a value at an instant, not a sum of deltas, and the one time this
 /// family of instrument was built the other way round in this cluster it
 /// exported zero under load and cost a long investigation to explain.
-static NOTION_WATERMARK: AtomicI64 = AtomicI64::new(0);
 static LAST_PASS_CAL: AtomicI64 = AtomicI64::new(0);
 static LAST_PASS_NOTION: AtomicI64 = AtomicI64::new(0);
+
+/// The Notion watermark, per calendar.
+///
+/// A single atomic until links became plural, which would have made this
+/// gauge meaningless the moment a second one existed: each link's pass would
+/// overwrite the other's value and the series would flap between two
+/// unrelated numbers at the collection interval. That is the same shape as
+/// the `service.instance.id` collision that made notion-caldav-saas's
+/// counters run backwards -- one series being written by two reporters.
+static WATERMARKS: std::sync::OnceLock<std::sync::RwLock<HashMap<String, i64>>> =
+    std::sync::OnceLock::new();
+
+fn watermarks() -> &'static std::sync::RwLock<HashMap<String, i64>> {
+    WATERMARKS.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
 
 pub struct Instruments {
     pass_duration: Histogram<f64>,
@@ -111,8 +126,22 @@ fn instruments() -> &'static Instruments {
                  with no time in it, and inventing one would be worse than reporting none.",
             )
             .with_callback(|observer| {
-                if let Some(age) = age_of(&NOTION_WATERMARK) {
-                    observer.observe(age, &[KeyValue::new("direction", NOTION_TO_CALENDAR)]);
+                let Ok(marks) = watermarks().read() else {
+                    return;
+                };
+                // One point per calendar. Without the label the points would
+                // be the same series reported repeatedly, and whichever
+                // arrived last would win.
+                for (calendar, at) in marks.iter() {
+                    if let Some(age) = age_since(*at) {
+                        observer.observe(
+                            age,
+                            &[
+                                KeyValue::new("direction", NOTION_TO_CALENDAR),
+                                KeyValue::new("calendar", calendar.clone()),
+                            ],
+                        );
+                    }
                 }
             })
             .build();
@@ -187,7 +216,12 @@ fn instruments() -> &'static Instruments {
 /// is clamped to zero rather than exported, because a negative duration on a
 /// gauge reads as a bug in the bridge rather than as clock skew.
 fn age_of(cell: &AtomicI64) -> Option<f64> {
-    let at = cell.load(Ordering::Relaxed);
+    age_since(cell.load(Ordering::Relaxed))
+}
+
+/// Zero means "never", which reads as "nothing to say" rather than as an age
+/// of fifty-six years.
+fn age_since(at: i64) -> Option<f64> {
     if at == 0 {
         return None;
     }
@@ -246,9 +280,11 @@ pub fn pass(direction: &'static str, seconds: f64, applied: u64, ok: bool) {
 /// The Notion cursor, as Notion's own `last_edited_time` rather than this
 /// machine's clock -- which is also how it is stored, and for the same
 /// reason: a watermark taken from the local clock is wrong by the skew.
-pub fn notion_watermark(at: chrono::DateTime<chrono::Utc>) {
+pub fn notion_watermark(calendar_uri: &str, at: chrono::DateTime<chrono::Utc>) {
     let _ = instruments();
-    NOTION_WATERMARK.store(at.timestamp(), Ordering::Relaxed);
+    if let Ok(mut marks) = watermarks().write() {
+        marks.insert(calendar_uri.to_string(), at.timestamp());
+    }
 }
 
 /// One Notion API call. `operation` comes from `notion::operation_of`, which
@@ -345,6 +381,6 @@ mod tests {
         calendar_read("sync", "ok");
         calendar_write("put", "ok");
         echo_suppressed(NOTION_TO_CALENDAR, "identical");
-        notion_watermark(chrono::Utc::now());
+        notion_watermark("/calendars/alice/work/", chrono::Utc::now());
     }
 }

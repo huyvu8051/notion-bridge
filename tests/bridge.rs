@@ -124,10 +124,10 @@ impl Store for FakeStore {
         }
         Ok(())
     }
-    async fn target(&self) -> Result<Option<NotionTarget>> {
+    async fn target(&self, _calendar_uri: &str) -> Result<Option<NotionTarget>> {
         Ok(None)
     }
-    async fn set_target(&self, _t: &NotionTarget) -> Result<()> {
+    async fn set_target(&self, _calendar_uri: &str, _t: &NotionTarget) -> Result<()> {
         Ok(())
     }
 }
@@ -365,7 +365,7 @@ async fn an_error_type_exists_for_a_link_that_lost_its_page() {
 // HTTP like any other client, and the loop has to stop itself.
 // ---------------------------------------------------------------------------
 
-use notion_bridge::bridge::{pull_from_notion, NOTION_CURSOR};
+use notion_bridge::bridge::{notion_cursor_key, pull_from_notion};
 use notion_bridge::ports::Calendar;
 
 #[derive(Default)]
@@ -498,7 +498,11 @@ async fn a_page_with_no_event_yet_creates_one_on_the_calendar() {
 
     // The watermark is Notion's own value, never this machine's clock.
     assert_eq!(
-        store.token(NOTION_CURSOR).await.unwrap().as_deref(),
+        store
+            .token(&notion_cursor_key(CAL))
+            .await
+            .unwrap()
+            .as_deref(),
         Some("2026-01-02T10:00:00+00:00")
     );
 }

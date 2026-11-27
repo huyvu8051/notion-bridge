@@ -330,6 +330,19 @@ impl NotionClient<ReqwestHttp> {
             known,
         })
     }
+
+    /// A client for one link's token.
+    ///
+    /// `from_env` above reads a single process-wide `NOTION_TOKEN`, which is
+    /// the thing that made this bridge serve exactly one workspace. Once
+    /// tokens arrive per link -- one OAuth grant per account -- the token has
+    /// to be an argument.
+    pub fn with_token(token: &str, known: Option<NotionTarget>) -> Result<Self> {
+        Ok(NotionClient {
+            http: ReqwestHttp::new(token)?,
+            known,
+        })
+    }
 }
 
 impl<H: Http> NotionClient<H> {

@@ -1,15 +1,21 @@
-//! Keeps a CalDAV calendar and a Notion database saying the same thing.
+//! Keeps CalDAV calendars and Notion databases saying the same thing.
 //!
 //! The shape is deliberately boring: it is a CalDAV client, like the calendar
 //! app on a phone. It asks the server "what changed since this token?",
 //! applies what comes back to Notion, and only then stores the new token.
 //! Nothing reaches into the server's database, so the server's schema stays
 //! the server's business.
+//!
+//! One pair of loops runs per link. They share nothing: each has its own
+//! calendar credentials, its own Notion token, its own target and its own two
+//! cursors. That is the whole of what multi-tenancy means here, and every
+//! piece of it used to be a process-wide constant.
 
 use std::time::Duration;
 
 use notion_bridge::bridge::{self, Bridge};
-use notion_bridge::caldav::{CaldavClient, CaldavConfig};
+use notion_bridge::caldav::CaldavClient;
+use notion_bridge::link::Link;
 use notion_bridge::notion::NotionClient;
 use notion_bridge::ports::Store;
 use notion_bridge::store::PgStore;
@@ -18,40 +24,86 @@ use notion_bridge::store::PgStore;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Held for the whole of `main` so the batch processors flush on the way
     // out -- which here is a real exit path, since the `select!` below
-    // returns on ctrl_c rather than being killed. `None` when no OTLP
-    // endpoint is configured, in which case this installed exactly the
-    // stdout subscriber the bridge has always had and there is nothing to
-    // flush.
+    // returns on ctrl_c rather than being killed.
     let _otel = notion_bridge::telemetry::init();
-    // Registers the observable gauges before the first pass, so that "how far
-    // behind is it" has an answer during the window where it is most worth
-    // asking: a pod that has just started and has not finished a pass yet.
     notion_bridge::metrics::init();
 
-    // No defaults for any of these. A bridge that starts against whatever
-    // happened to be in the environment is a bridge that writes someone
-    // else's calendar into someone else's Notion.
+    // No defaults. A bridge that starts against whatever happened to be in
+    // the environment is a bridge that writes someone else's calendar into
+    // someone else's Notion.
     let database_url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
-    let parent_page = std::env::var("NOTION_PARENT_PAGE_ID")
-        .map_err(|_| "NOTION_PARENT_PAGE_ID is not set (the page the database is created under)")?;
-    let config = CaldavConfig::from_env()?;
-    let collection = config.collection.clone();
-
     let store = PgStore::connect(&database_url).await?;
-    let calendar = CaldavClient::new(config)?;
+
+    let links = notion_bridge::link::from_env()?;
+    if links.is_empty() {
+        return Err("no links configured; there is nothing to sync".into());
+    }
+
+    // Migration 0002 cannot fill in which calendar the old singleton row
+    // belonged to, because that lived in an environment variable. Done once,
+    // and said out loud: a silent rewrite of a row that decides which Notion
+    // database a calendar writes into is not something to discover later.
+    if let Some(first) = links.first() {
+        if store.adopt_legacy_target(first.calendar_uri()).await? {
+            tracing::info!(
+                calendar = %first.calendar_uri(),
+                "adopted the pre-0002 notion_target row"
+            );
+        }
+    }
+
+    let mut tasks = Vec::new();
+    for link in links {
+        tasks.push(tokio::spawn(run_link(link, store.clone())));
+    }
+
+    tracing::info!(links = tasks.len(), "watching");
+    tokio::select! {
+        _ = futures_util::future::join_all(&mut tasks) => {}
+        _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
+    }
+    for t in tasks {
+        t.abort();
+    }
+    Ok(())
+}
+
+/// Both directions for one link, forever.
+///
+/// A failure here is logged and retried rather than taken down the process:
+/// with more than one link, one Notion workspace revoking its token must not
+/// stop every other calendar from syncing.
+async fn run_link(link: Link, store: PgStore) {
+    let calendar_uri = link.calendar_uri().to_string();
+    if let Err(e) = run_link_inner(link, store, &calendar_uri).await {
+        tracing::error!(calendar = %calendar_uri, error = %e, "link stopped");
+    }
+}
+
+async fn run_link_inner(
+    link: Link,
+    store: PgStore,
+    calendar_uri: &str,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let calendar = CaldavClient::new(link.calendar.clone())?;
 
     // The ids are handed to the client so a renamed column is matched by id
     // rather than by name. Without them -- a cold start -- a name is the only
     // thing there is to match on, and that is the one case where it is used.
-    let known = store.target().await?;
-    let notion = NotionClient::from_env(known)?;
-    let target = bridge::ensure_target(&notion, &store, &parent_page).await?;
-    tracing::info!(data_source = %target.data_source_id, "notion target ready");
+    let known = store.target(calendar_uri).await?;
+    let notion = NotionClient::with_token(&link.notion_token, known)?;
+    let target =
+        bridge::ensure_target(&notion, &store, calendar_uri, &link.notion_parent_page).await?;
+    tracing::info!(
+        calendar = %calendar_uri,
+        data_source = %target.data_source_id,
+        "notion target ready"
+    );
 
     let handler = |change: &notion_bridge::types::Change| {
         let change = change.clone();
         let bridge = Bridge {
-            calendar_uri: &collection,
+            calendar_uri,
             notion: &notion,
             store: &store,
             target: &target,
@@ -67,25 +119,23 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let pull = async {
         loop {
             if let Err(e) =
-                bridge::pull_from_notion(&notion, &calendar, &store, &collection, &target).await
+                bridge::pull_from_notion(&notion, &calendar, &store, calendar_uri, &target).await
             {
-                tracing::warn!(error = %e, "notion pass failed; retrying");
+                tracing::warn!(calendar = %calendar_uri, error = %e, "notion pass failed; retrying");
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     };
 
-    tracing::info!(collection = %collection, "watching both sides");
     tokio::select! {
         _ = notion_bridge::sync::run(
             &calendar,
             &store,
-            &collection,
+            calendar_uri,
             Duration::from_secs(30),
             handler,
         ) => {}
         _ = pull => {}
-        _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
     }
     Ok(())
 }

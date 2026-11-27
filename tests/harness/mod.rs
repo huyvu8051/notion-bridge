@@ -426,11 +426,11 @@ impl Store for CrashStore<'_> {
         }
         self.inner.put_link(link).await
     }
-    async fn target(&self) -> Result<Option<NotionTarget>> {
-        self.inner.target().await
+    async fn target(&self, calendar_uri: &str) -> Result<Option<NotionTarget>> {
+        self.inner.target(calendar_uri).await
     }
-    async fn set_target(&self, target: &NotionTarget) -> Result<()> {
-        self.inner.set_target(target).await
+    async fn set_target(&self, calendar_uri: &str, target: &NotionTarget) -> Result<()> {
+        self.inner.set_target(calendar_uri, target).await
     }
 }
 
@@ -467,7 +467,7 @@ impl Harness {
         let http =
             ReqwestHttp::with_base("test-token", &mock.base_url()).expect("the transport builds");
         let notion = NotionClient::with_http(http, None);
-        let target = bridge::ensure_target(&notion, &db.store, PARENT_PAGE)
+        let target = bridge::ensure_target(&notion, &db.store, &collection, PARENT_PAGE)
             .await
             .expect("the database is created from the template");
 
@@ -495,7 +495,7 @@ impl Harness {
     pub async fn watermark(&self) -> Option<String> {
         self.db
             .store
-            .token(bridge::NOTION_CURSOR)
+            .token(&bridge::notion_cursor_key(&self.collection))
             .await
             .expect("a read")
     }

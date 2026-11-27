@@ -1185,6 +1185,7 @@ dependencies = [
  "base64 0.22.1",
  "caldav-rs",
  "chrono",
+ "futures-util",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",

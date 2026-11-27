@@ -149,10 +149,11 @@ impl Bridge<'_> {
 pub async fn ensure_target(
     notion: &dyn Notion,
     store: &dyn Store,
+    calendar_uri: &str,
     parent_page_id: &str,
 ) -> Result<NotionTarget> {
     let target = notion.ensure_target(parent_page_id).await?;
-    store.set_target(&target).await?;
+    store.set_target(calendar_uri, &target).await?;
     Ok(target)
 }
 
@@ -200,7 +201,18 @@ pub async fn push_to_calendar(
 /// getting one of its own: both answer "how far has this direction got?",
 /// and the only difference is that one value is a token the server issued
 /// and the other is a timestamp Notion issued.
-pub const NOTION_CURSOR: &str = "notion:last-edited";
+/// The Notion-side watermark, as a `sync_cursor` key.
+///
+/// Per calendar, and that is not cosmetic. This used to be the bare constant
+/// `"notion:last-edited"`, shared by every pass. With one calendar that is
+/// correct and with two it loses edits silently: whichever link runs last
+/// writes the newest `last_edited_time` it saw, and the other link's next
+/// pass asks Notion for changes *after* that -- skipping every edit in its
+/// own database that happened in between. Nothing errors; the events simply
+/// never arrive.
+pub fn notion_cursor_key(calendar_uri: &str) -> String {
+    format!("notion:last-edited:{calendar_uri}")
+}
 
 /// How far back to re-ask.
 ///
@@ -262,7 +274,7 @@ async fn pull_pass(
     let mut applied: u64 = 0;
     let outcome = async {
         let since = store
-            .token(NOTION_CURSOR)
+            .token(&notion_cursor_key(calendar_uri))
             .await?
             .filter(|s| !s.is_empty())
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
@@ -272,7 +284,7 @@ async fn pull_pass(
         // Notion is exactly when "how far behind is it" needs an answer, and
         // a gauge that only updates on success goes quiet precisely then.
         if let Some(mark) = since {
-            crate::metrics::notion_watermark(mark);
+            crate::metrics::notion_watermark(calendar_uri, mark);
         }
 
         let pages = notion
@@ -307,8 +319,10 @@ async fn pull_pass(
         // machine's clock. A watermark taken from the local clock loses every
         // page edited inside the skew, silently and permanently.
         if let Some(mark) = newest {
-            store.set_token(NOTION_CURSOR, &mark.to_rfc3339()).await?;
-            crate::metrics::notion_watermark(mark);
+            store
+                .set_token(&notion_cursor_key(calendar_uri), &mark.to_rfc3339())
+                .await?;
+            crate::metrics::notion_watermark(calendar_uri, mark);
         }
         Ok(())
     }

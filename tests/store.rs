@@ -10,6 +10,10 @@ use chrono::{TimeZone, Utc};
 use notion_bridge::ports::{Error, Store};
 use notion_bridge::types::{Link, LinkState, NotionTarget};
 
+/// The collection these per-calendar rows belong to. Before migration 0002
+/// `notion_target` was a singleton and needed no such thing.
+const CAL: &str = "/calendars/alice/work/";
+
 fn target() -> NotionTarget {
     NotionTarget {
         data_source_id: "ds_7f3c".into(),
@@ -175,15 +179,15 @@ async fn an_unknown_state_in_the_table_is_an_error() {
 #[tokio::test]
 async fn target_is_absent_before_anything_is_stored() {
     let db = common::db().await;
-    assert_eq!(db.target().await.unwrap(), None);
+    assert_eq!(db.target(CAL).await.unwrap(), None);
 }
 
 #[tokio::test]
 async fn target_round_trips_and_stays_one_row() {
     let db = common::db().await;
 
-    db.set_target(&target()).await.unwrap();
-    assert_eq!(db.target().await.unwrap(), Some(target()));
+    db.set_target(CAL, &target()).await.unwrap();
+    assert_eq!(db.target(CAL).await.unwrap(), Some(target()));
 
     // `ensure_target` runs on every start and will write the same thing
     // again, possibly with a replaced property id. The table must hold the
@@ -192,8 +196,8 @@ async fn target_round_trips_and_stays_one_row() {
         prop_notes: "n%5EqK2".into(),
         ..target()
     };
-    db.set_target(&moved).await.unwrap();
-    assert_eq!(db.target().await.unwrap(), Some(moved));
+    db.set_target(CAL, &moved).await.unwrap();
+    assert_eq!(db.target(CAL).await.unwrap(), Some(moved));
 
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM notion_target")
         .fetch_one(&db.pool)
@@ -202,23 +206,99 @@ async fn target_round_trips_and_stays_one_row() {
     assert_eq!(n, 1);
 }
 
-/// The single-row table is single-row because the schema says so, not because
-/// every caller remembers to pass `1`.
+/// Two calendars, two Notion databases, no interference.
+///
+/// This replaces a test that asserted the opposite: `notion_target` used to
+/// carry `CHECK (id = 1)` and that test proved a second row was refused. The
+/// constraint was the thing making this bridge single-tenant, so the test
+/// that guarded it had to be inverted rather than deleted -- what used to be
+/// the invariant is now the bug.
 #[tokio::test]
-async fn a_second_target_row_is_refused() {
+async fn each_calendar_gets_its_own_target() {
     let db = common::db().await;
-    db.set_target(&target()).await.unwrap();
-    let err = sqlx::query(
+    let other_cal = "/calendars/bob/personal/";
+    let other = NotionTarget {
+        data_source_id: "ds-bob".into(),
+        ..target()
+    };
+
+    db.set_target(CAL, &target()).await.unwrap();
+    db.set_target(other_cal, &other).await.unwrap();
+
+    assert_eq!(db.target(CAL).await.unwrap(), Some(target()));
+    assert_eq!(db.target(other_cal).await.unwrap(), Some(other));
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM notion_target")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 2, "both rows must exist; one would mean they collided");
+}
+
+/// Rewriting one calendar's target must not touch another's.
+#[tokio::test]
+async fn upserting_one_target_leaves_the_others_alone() {
+    let db = common::db().await;
+    let other_cal = "/calendars/bob/personal/";
+    db.set_target(CAL, &target()).await.unwrap();
+    db.set_target(
+        other_cal,
+        &NotionTarget {
+            data_source_id: "ds-bob".into(),
+            ..target()
+        },
+    )
+    .await
+    .unwrap();
+
+    db.set_target(
+        CAL,
+        &NotionTarget {
+            data_source_id: "ds-moved".into(),
+            ..target()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        db.target(other_cal).await.unwrap().unwrap().data_source_id,
+        "ds-bob"
+    );
+}
+
+/// The pre-0002 row had no calendar, because which calendar it belonged to
+/// lived in an environment variable. It is adopted once, and only if it has
+/// not been claimed already.
+#[tokio::test]
+async fn the_legacy_row_is_adopted_once_and_never_steals_another() {
+    let db = common::db().await;
+    sqlx::query(
         "INSERT INTO notion_target \
-           (id, data_source_id, prop_title, prop_date, prop_notes, prop_location, prop_uid) \
-         VALUES (2, 'other', 'a', 'b', 'c', 'd', 'e')",
+           (calendar_uri, data_source_id, prop_title, prop_date, prop_notes, prop_location, prop_uid) \
+         VALUES (NULL, 'ds-legacy', 'a', 'b', 'c', 'd', 'e')",
     )
     .execute(&db.pool)
     .await
-    .expect_err("id = 2 must violate the singleton check");
+    .unwrap();
+
+    assert!(db.adopt_legacy_target(CAL).await.unwrap(), "first adopt");
+    assert_eq!(
+        db.target(CAL).await.unwrap().unwrap().data_source_id,
+        "ds-legacy"
+    );
+
+    // Idempotent, and -- more importantly -- it must not re-point a row that
+    // now belongs to a calendar at some other calendar.
     assert!(
-        err.to_string().contains("notion_target_singleton"),
-        "got {err}"
+        !db.adopt_legacy_target("/calendars/bob/personal/")
+            .await
+            .unwrap(),
+        "a second adopt has nothing to claim"
+    );
+    assert_eq!(
+        db.target(CAL).await.unwrap().unwrap().data_source_id,
+        "ds-legacy"
     );
 }
 
@@ -318,4 +398,101 @@ fn the_migration_waits_on_the_advisory_lock() {
         )
         .unwrap();
     assert_eq!(tables, 3);
+}
+
+/// Two calendars must not share the Notion watermark.
+///
+/// The key used to be the bare constant `"notion:last-edited"`. With one
+/// calendar that is correct; with two it loses edits and says nothing.
+/// Whichever link finishes last writes the newest `last_edited_time` it saw,
+/// and the other link's next pass asks Notion for changes *after* that --
+/// skipping every edit in its own database that happened in between.
+///
+/// Asserted through the store rather than on the key string, because what
+/// matters is that one calendar's cursor cannot be read as another's.
+#[tokio::test]
+async fn the_notion_cursor_is_per_calendar() {
+    use notion_bridge::bridge::notion_cursor_key;
+
+    let db = common::db().await;
+    let a = "/calendars/alice/work/";
+    let b = "/calendars/bob/personal/";
+
+    db.set_token(&notion_cursor_key(a), "2026-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    db.set_token(&notion_cursor_key(b), "2026-06-01T00:00:00Z")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        db.token(&notion_cursor_key(a)).await.unwrap().as_deref(),
+        Some("2026-01-01T00:00:00Z"),
+        "bob's later watermark must not have advanced alice's"
+    );
+    assert_eq!(
+        db.token(&notion_cursor_key(b)).await.unwrap().as_deref(),
+        Some("2026-06-01T00:00:00Z")
+    );
+}
+
+/// The upgrade path, not the fresh-install path.
+///
+/// Every other test here starts from an empty schema and runs both
+/// migrations together, which proves 0002 is well-formed and proves nothing
+/// at all about the database that is actually deployed: that one has 0001's
+/// shape, with the singleton `CHECK (id = 1)`, the `id` primary key, and a
+/// row in it that decides which Notion database a live calendar writes into.
+///
+/// If 0002 fails against that shape the bridge crash-loops; if it succeeds
+/// but drops the row, the bridge quietly creates a *second* Notion database
+/// and starts writing events into it. The second is worse and would not look
+/// like a migration problem.
+#[tokio::test]
+async fn migrating_an_old_database_keeps_its_row() {
+    let db = common::db().await;
+
+    // Put the schema back the way 0001 left it, with 0002 already applied by
+    // the harness -- so this is the real "before", reconstructed.
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS notion_target; \
+         CREATE TABLE notion_target ( \
+             id             int PRIMARY KEY DEFAULT 1 \
+                 CONSTRAINT notion_target_singleton CHECK (id = 1), \
+             data_source_id text NOT NULL, \
+             prop_title     text NOT NULL, \
+             prop_date      text NOT NULL, \
+             prop_notes     text NOT NULL, \
+             prop_location  text NOT NULL, \
+             prop_uid       text NOT NULL \
+         ); \
+         INSERT INTO notion_target \
+           (data_source_id, prop_title, prop_date, prop_notes, prop_location, prop_uid) \
+         VALUES ('ds-live', 'title-id', 'date-id', 'notes-id', 'loc-id', 'uid-id');",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("the pre-0002 shape is reconstructible");
+
+    db.store
+        .migrate()
+        .await
+        .expect("0002 applies to the old shape");
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM notion_target")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "the live row must survive the migration");
+
+    assert!(
+        db.adopt_legacy_target(CAL).await.unwrap(),
+        "the surviving row has no calendar yet and must be adopted"
+    );
+    assert_eq!(
+        db.target(CAL).await.unwrap().unwrap().data_source_id,
+        "ds-live",
+        "after adoption the bridge must find the same Notion database it was \
+         already writing to -- not create a new one"
+    );
 }

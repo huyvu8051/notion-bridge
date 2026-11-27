@@ -82,7 +82,14 @@ impl PgStore {
     /// Returns an error rather than logging one. Swallowing this is how a
     /// process ends up serving requests against tables that are not there.
     pub async fn migrate(&self) -> Result<()> {
-        let sql = include_str!("../migrations/0001_init.sql");
+        // Concatenated rather than run as separate transactions: they are
+        // one unit of "bring this database up to date", and a crash between
+        // two of them would leave a shape no code expects.
+        let sql = concat!(
+            include_str!("../migrations/0001_init.sql"),
+            "\n",
+            include_str!("../migrations/0002_per_link.sql"),
+        );
         let mut tx = self.pool.begin().await.map_err(db)?;
         // Both replicas run this at startup, and `CREATE TABLE IF NOT EXISTS`
         // does not make the loser wait -- Postgres resolves that race by
@@ -98,6 +105,28 @@ impl PgStore {
         sqlx::raw_sql(sql).execute(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(())
+    }
+
+    /// Gives the one pre-existing `notion_target` row a calendar.
+    ///
+    /// Before migration 0002 that table held a single row keyed by `id = 1`,
+    /// and which calendar it belonged to lived in `CALDAV_COLLECTION` -- an
+    /// environment variable, which the migration cannot read. So the backfill
+    /// happens here, once, at startup.
+    ///
+    /// `WHERE calendar_uri IS NULL` makes it idempotent and makes it safe
+    /// with more than one link configured: only a row that has never been
+    /// claimed is adopted, so this cannot steal a row that already belongs to
+    /// another calendar. Returns whether it adopted anything, so the caller
+    /// can say so in the log rather than leave a silent rewrite.
+    pub async fn adopt_legacy_target(&self, calendar_uri: &str) -> Result<bool> {
+        let done =
+            sqlx::query("UPDATE notion_target SET calendar_uri = $1 WHERE calendar_uri IS NULL")
+                .bind(calendar_uri)
+                .execute(&self.pool)
+                .await
+                .map_err(db)?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Cheapest possible round trip, for a readiness probe. Acquiring the
@@ -203,11 +232,12 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn target(&self) -> Result<Option<NotionTarget>> {
+    async fn target(&self, calendar_uri: &str) -> Result<Option<NotionTarget>> {
         let row = sqlx::query(
             "SELECT data_source_id, prop_title, prop_date, prop_notes, prop_location, prop_uid \
-             FROM notion_target WHERE id = 1",
+             FROM notion_target WHERE calendar_uri = $1",
         )
+        .bind(calendar_uri)
         .fetch_optional(&self.pool)
         .await
         .map_err(db)?;
@@ -223,12 +253,12 @@ impl Store for PgStore {
         }))
     }
 
-    async fn set_target(&self, target: &NotionTarget) -> Result<()> {
+    async fn set_target(&self, calendar_uri: &str, target: &NotionTarget) -> Result<()> {
         sqlx::query(
             "INSERT INTO notion_target \
-               (id, data_source_id, prop_title, prop_date, prop_notes, prop_location, prop_uid) \
-             VALUES (1, $1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (id) DO UPDATE SET \
+               (calendar_uri, data_source_id, prop_title, prop_date, prop_notes, prop_location, prop_uid) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (calendar_uri) DO UPDATE SET \
                data_source_id = EXCLUDED.data_source_id, \
                prop_title     = EXCLUDED.prop_title, \
                prop_date      = EXCLUDED.prop_date, \
@@ -236,6 +266,7 @@ impl Store for PgStore {
                prop_location  = EXCLUDED.prop_location, \
                prop_uid       = EXCLUDED.prop_uid",
         )
+        .bind(calendar_uri)
         .bind(&target.data_source_id)
         .bind(&target.prop_title)
         .bind(&target.prop_date)

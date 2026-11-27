@@ -78,6 +78,10 @@ pub trait Store: Send + Sync {
     /// href, so it needs the other way round.
     async fn link_by_uid(&self, calendar_uri: &str, uid: &str) -> Result<Option<Link>>;
     async fn put_link(&self, link: &Link) -> Result<()>;
-    async fn target(&self) -> Result<Option<NotionTarget>>;
-    async fn set_target(&self, target: &NotionTarget) -> Result<()>;
+    /// The Notion database this calendar is bound to.
+    ///
+    /// Keyed by calendar, not global. It used to be a singleton table, which
+    /// said in SQL that exactly one Notion database could exist.
+    async fn target(&self, calendar_uri: &str) -> Result<Option<NotionTarget>>;
+    async fn set_target(&self, calendar_uri: &str, target: &NotionTarget) -> Result<()>;
 }

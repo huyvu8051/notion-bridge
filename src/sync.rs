@@ -239,10 +239,10 @@ mod tests {
         async fn put_link(&self, _link: &Link) -> Result<()> {
             Ok(())
         }
-        async fn target(&self) -> Result<Option<NotionTarget>> {
+        async fn target(&self, _calendar_uri: &str) -> Result<Option<NotionTarget>> {
             Ok(None)
         }
-        async fn set_target(&self, _target: &NotionTarget) -> Result<()> {
+        async fn set_target(&self, _calendar_uri: &str, _target: &NotionTarget) -> Result<()> {
             Ok(())
         }
     }
