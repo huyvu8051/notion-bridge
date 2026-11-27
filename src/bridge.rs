@@ -294,8 +294,7 @@ async fn pull_pass(
             // applied no changes, and calling that "15 changes applied" would
             // make an idle bridge look permanently busy -- which is the exact
             // reading this instrumentation exists to make impossible.
-            if apply_notion_page(&ctx, &page_id, &fields, edited).await?
-            {
+            if apply_notion_page(&ctx, &page_id, &fields, edited).await? {
                 applied += 1;
             }
             newest = Some(match newest {
