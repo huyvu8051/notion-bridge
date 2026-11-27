@@ -44,11 +44,30 @@ use crate::common::TestDb;
 /// read as "the bridge cannot reach Postgres", which is the wrong lesson.
 static HARNESSES: Semaphore = Semaphore::const_new(4);
 
-const MAINTENANCE_URL: &str = "postgres://postgres:bench@127.0.0.1:55432/postgres";
+/// Where to connect to create and drop the per-test databases. Overridable
+/// because the default is a local convenience, not a property of the tests:
+/// CI has its own Postgres on 5432 with different credentials, and hard-coding
+/// 55432 here is one of the two reasons this suite could never run there.
+fn maintenance_url() -> String {
+    std::env::var("NB_TEST_PG_URL")
+        .unwrap_or_else(|_| "postgres://postgres:bench@127.0.0.1:55432/postgres".into())
+}
+
+/// The same server, with `{database}` to be filled in per test.
+fn database_url(database: &str) -> String {
+    let base = maintenance_url();
+    match base.rfind('/') {
+        Some(i) => format!("{}/{database}", &base[..i]),
+        None => format!("{base}/{database}"),
+    }
+}
 
 fn caldav_binary() -> String {
-    std::env::var("CALDAV_RS_BIN")
-        .unwrap_or_else(|_| "/Users/huyvu8051/projects/caldav-rs/target/release/caldav-rs".into())
+    // No default path. The old one was absolute and pointed into one
+    // developer's home directory, so the suite was unrunnable anywhere else --
+    // including CI, where it failed every build and, because Build & Push is
+    // gated on this job, silently stopped every image from being published.
+    std::env::var("CALDAV_RS_BIN").unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -68,25 +87,28 @@ impl CaldavServer {
     pub async fn start() -> CaldavServer {
         let bin = caldav_binary();
         assert!(
-            std::path::Path::new(&bin).exists(),
-            "caldav-rs is not built: {bin} does not exist. \
-             `cd /Users/huyvu8051/projects/caldav-rs && cargo build --release`"
+            !bin.is_empty() && std::path::Path::new(&bin).exists(),
+            "CALDAV_RS_BIN must point at a caldav-rs binary (got {bin:?}). \
+             Locally: `cd ../caldav-rs && cargo build --release` then \
+             `export CALDAV_RS_BIN=$PWD/target/release/caldav-rs`."
         );
 
         let database = format!("nb_inv_{}", uuid::Uuid::new_v4().simple());
         {
             let admin = PgPoolOptions::new()
                 .max_connections(1)
-                .connect(MAINTENANCE_URL)
+                .connect(&maintenance_url())
                 .await
-                .expect("Postgres must be running on 127.0.0.1:55432");
+                .unwrap_or_else(|e| {
+                    panic!("Postgres must be reachable at {}: {e}", maintenance_url())
+                });
             sqlx::raw_sql(&format!("CREATE DATABASE {database}"))
                 .execute(&admin)
                 .await
                 .expect("the calendar must get a database of its own");
             admin.close().await;
         }
-        let url = format!("postgres://postgres:bench@127.0.0.1:55432/{database}");
+        let url = database_url(&database);
 
         // A username with no dashes: it ends up inside an href, and the
         // collection path is compared literally all over this suite.
@@ -162,7 +184,7 @@ impl Drop for CaldavServer {
                 rt.block_on(async {
                     if let Ok(admin) = PgPoolOptions::new()
                         .max_connections(1)
-                        .connect(MAINTENANCE_URL)
+                        .connect(&maintenance_url())
                         .await
                     {
                         let _ = sqlx::raw_sql(&format!(

@@ -30,9 +30,24 @@ jobs:
       # --all-targets, so the tests and examples are linted too; the repo's
       # own CLAUDE.md asks for that spelling.
       - run: cargo clippy --all-targets -- -D warnings
+      # The invariants suite drives a real caldav-rs process rather than a
+      # mock, which is the whole point of it -- it is the only thing that
+      # checks the bridge against the server's actual behaviour. That needs
+      # the binary, so CI builds it. Without this the suite fails every run,
+      # and since Build & Push is gated on this job, no image is ever
+      # published; that is exactly how the bridge ended up deployed from a
+      # binary predating its OpenTelemetry work.
+      - name: Build caldav-rs for the invariants harness
+        run: |
+          cargo install --locked --git https://github.com/huyvu8051/caldav-rs \
+            --root "$RUNNER_TEMP/caldav" caldav-rs
       - name: cargo test
         env:
           DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/notion_bridge
+          # The harness creates and drops a database per test, so it connects
+          # to `postgres` rather than to the app's database.
+          NB_TEST_PG_URL: postgres://postgres:test@127.0.0.1:5432/postgres
+          CALDAV_RS_BIN: ${{ runner.temp }}/caldav/bin/caldav-rs
         run: cargo test
 
   image:
