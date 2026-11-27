@@ -1,7 +1,15 @@
 # cargo-chef so a dependency-only layer survives source edits. Without it
 # every push recompiles sqlx, reqwest and the caldav-rs git dependency from
 # scratch -- minutes a time.
-FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
+# `-bookworm`, not the bare `latest-rust-1`, and this is load-bearing. That
+# tag is rolling: it moved to a trixie base (glibc 2.38) while the runtime
+# stage below stayed on bookworm-slim (glibc 2.36). The build keeps
+# succeeding; the binary then dies at startup with
+#   libc.so.6: version `GLIBC_2.38' not found
+# which is why one caldav replica sat in CrashLoopBackOff on an image whose
+# sibling, built before the tag moved, ran fine. Pin the Debian base so the
+# builder and the runtime cannot drift apart; the Rust version stays rolling.
+FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
 WORKDIR /app
 
 FROM chef AS planner
