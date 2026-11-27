@@ -18,6 +18,17 @@ pub enum Error {
     /// a bridge gets stuck forever after a collection is recreated.
     #[error("sync token rejected; a full resync is required")]
     SyncTokenInvalid,
+    /// Notion refused the token: revoked in the workspace's Connections
+    /// settings, or the integration removed.
+    ///
+    /// Its own variant because it is the one failure with a user-facing
+    /// repair and no amount of retrying fixes it -- everything else here is
+    /// either transient or a bug. Folded into `Protocol`, it was
+    /// indistinguishable from a malformed response, and the sync loop
+    /// retried a dead grant every thirty seconds forever while the person
+    /// whose calendar had stopped was told nothing.
+    #[error("notion refused the token: {0}")]
+    Unauthorized(String),
     #[error("transport: {0}")]
     Transport(String),
     #[error("unexpected response: {0}")]

@@ -25,6 +25,10 @@ pub struct Link {
     /// title, which is the part that could pick the wrong database once a
     /// workspace holds two.
     pub notion_database_id: Option<String>,
+    /// The portal's row for this grant, so a refusal can be written back
+    /// against the right one. `None` for a link built from the environment,
+    /// where there is no portal to tell.
+    pub connection_id: Option<i64>,
 }
 
 impl Link {
@@ -51,7 +55,7 @@ pub async fn from_portal(pool: &sqlx::PgPool, caldav_base_url: &str) -> Result<V
     let rows = sqlx::query(
         "SELECT l.caldav_calendar_uri, l.notion_parent_page, l.notion_database_id,
                 a.caldav_username, a.caldav_password,
-                c.access_token
+                c.id AS connection_id, c.access_token
          FROM calendar_link l
          JOIN account a ON a.id = l.account_id
          JOIN notion_connection c ON c.id = l.notion_connection_id
@@ -78,6 +82,7 @@ pub async fn from_portal(pool: &sqlx::PgPool, caldav_base_url: &str) -> Result<V
                 .get::<Option<String>, _>("notion_parent_page")
                 .unwrap_or_default(),
             notion_database_id: r.get("notion_database_id"),
+            connection_id: r.get("connection_id"),
         })
         .collect())
 }
@@ -103,5 +108,28 @@ pub fn from_env() -> Result<Vec<Link>> {
         notion_token,
         notion_parent_page,
         notion_database_id: None,
+        connection_id: None,
     }])
+}
+
+/// Records that Notion refused this grant.
+///
+/// Written into the portal's table, which is the one place a person will see
+/// it. The bridge is what discovers the refusal -- it is the thing calling
+/// Notion every thirty seconds -- and without this the discovery stays in a
+/// log nobody reads while the calendar silently stops.
+///
+/// `WHERE token_invalid_since IS NULL` so the recorded time is when it first
+/// failed rather than when it was last retried, which is the difference
+/// between "stale since Tuesday" and "stale since just now" on every pass.
+pub async fn mark_refused(pool: &sqlx::PgPool, connection_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE notion_connection SET token_invalid_since = now()
+         WHERE id = $1 AND token_invalid_since IS NULL",
+    )
+    .bind(connection_id)
+    .execute(pool)
+    .await
+    .map_err(|e| Error::Storage(e.to_string()))?;
+    Ok(())
 }

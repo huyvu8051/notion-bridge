@@ -961,6 +961,13 @@ fn fields_from_page(target: &NotionTarget, page: &Value) -> Result<Option<EventF
 /// is [`Error::Transport`]; a 4xx is the bridge being wrong about something and
 /// is [`Error::Protocol`]. Neither is a panic, and the code is kept because it
 /// is the only part of the message worth matching on.
+/// Test-visible alias. The mapping is small and entirely about which
+/// failures are worth distinguishing, which is exactly the kind of thing
+/// that gets flattened by a later edit if nothing asserts it.
+pub fn api_error_for_test(status: u16, body: &Value) -> Error {
+    api_error(status, body)
+}
+
 fn api_error(status: u16, body: &Value) -> Error {
     let code = body
         .get("code")
@@ -973,6 +980,8 @@ fn api_error(status: u16, body: &Value) -> Error {
     let text = format!("notion HTTP {status} {code}: {message}");
     if status == 429 || status >= 500 {
         Error::Transport(text)
+    } else if status == 401 {
+        Error::Unauthorized(text)
     } else {
         Error::Protocol(text)
     }

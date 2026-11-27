@@ -667,3 +667,25 @@ async fn a_page_authored_in_notion_reaches_the_calendar() {
     let (ics, _) = cal.get(&puts[0].0).await.unwrap().unwrap();
     assert!(ics.contains("SUMMARY:Typed straight into Notion"), "{ics}");
 }
+
+/// A 401 from Notion is its own error, not a protocol error.
+///
+/// This is the whole chain that tells somebody their calendar stopped: the
+/// bridge is the only thing calling Notion every thirty seconds, so it is
+/// the only thing that finds out, and it can only act on a refusal it can
+/// tell apart. Folded into `Protocol` it was indistinguishable from a
+/// malformed response -- retried forever, reported to nobody.
+#[test]
+fn a_refused_token_is_distinguishable_from_a_bad_response() {
+    use notion_bridge::notion::api_error_for_test as api_error;
+    use notion_bridge::ports::Error;
+    use serde_json::json;
+
+    let body = json!({ "code": "unauthorized", "message": "API token is invalid." });
+    assert!(matches!(api_error(401, &body), Error::Unauthorized(_)));
+
+    // The neighbours stay where they were.
+    assert!(matches!(api_error(400, &body), Error::Protocol(_)));
+    assert!(matches!(api_error(429, &body), Error::Transport(_)));
+    assert!(matches!(api_error(503, &body), Error::Transport(_)));
+}

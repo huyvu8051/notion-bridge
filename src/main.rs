@@ -140,7 +140,10 @@ async fn supervise(
             if dead {
                 running.remove(&uri);
                 tracing::info!(calendar = %uri, "starting link");
-                running.insert(uri, tokio::spawn(run_link(link.clone(), store.clone())));
+                running.insert(
+                    uri,
+                    tokio::spawn(run_link(link.clone(), store.clone(), portal.clone())),
+                );
             }
         }
 
@@ -175,11 +178,45 @@ async fn supervise(
 /// A failure here is logged and retried rather than taken down the process:
 /// with more than one link, one Notion workspace revoking its token must not
 /// stop every other calendar from syncing.
-async fn run_link(link: Link, store: PgStore) {
+async fn run_link(link: Link, store: PgStore, portal: Option<sqlx::PgPool>) {
     let calendar_uri = link.calendar_uri().to_string();
+    let connection_id = link.connection_id;
     if let Err(e) = run_link_inner(link, store, &calendar_uri).await {
+        // A refused token is recorded where somebody will see it, not only
+        // logged. The portal shows it and offers the reconnect; this loop is
+        // simply the first to find out, and `from_portal` stops selecting
+        // the link on the next pass so it is not retried forever.
+        if refused(e.as_ref()) {
+            if let (Some(pool), Some(id)) = (portal.as_ref(), connection_id) {
+                if let Err(e) = notion_bridge::link::mark_refused(pool, id).await {
+                    tracing::warn!(error = %e, "could not record the refusal");
+                }
+            }
+            tracing::warn!(calendar = %calendar_uri, error = %e, "notion refused this grant");
+            return;
+        }
         tracing::error!(calendar = %calendar_uri, error = %e, "link stopped");
     }
+}
+
+/// Whether a boxed error is Notion refusing the token.
+///
+/// By downcast rather than by matching a string: the error crosses a
+/// `Box<dyn Error>` on the way out of `run_link_inner`, and matching on the
+/// message would break the first time the wording changed -- silently, which
+/// is the whole failure mode this is here to end.
+fn refused(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if matches!(
+            err.downcast_ref::<notion_bridge::ports::Error>(),
+            Some(notion_bridge::ports::Error::Unauthorized(_))
+        ) {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
 }
 
 async fn run_link_inner(
