@@ -142,6 +142,13 @@ where
         match outcome {
             Ok(0) => tracing::debug!(%collection, "nothing changed"),
             Ok(n) => tracing::info!(%collection, changes = n, "batch applied"),
+            // Expected, not broken: the calendar was removed and this task
+            // has not been told yet. INFO rather than ERROR, because an
+            // alert on sync errors should not fire every time somebody
+            // disconnects a database.
+            Err(Error::CollectionGone) => {
+                tracing::info!(%collection, "the calendar is gone; waiting to be stopped")
+            }
             Err(e) => tracing::error!(%collection, error = %e, "sync failed; retrying"),
         }
         tokio::time::sleep(interval).await;

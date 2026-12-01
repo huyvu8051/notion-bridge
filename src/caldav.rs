@@ -334,6 +334,14 @@ pub fn classify(status: StatusCode, body: &str) -> Error {
     if status == StatusCode::FORBIDDEN && body.contains("valid-sync-token") {
         return Error::SyncTokenInvalid;
     }
+    // A 404 reaching here is always the collection: a missing *object* is
+    // answered before this point -- `Ok(None)` on GET, success on DELETE --
+    // so what is left is a REPORT, a PROPFIND or a PUT against a collection
+    // that is not there. The ordinary way for that to happen is somebody
+    // pressing Disconnect.
+    if status == StatusCode::NOT_FOUND {
+        return Error::CollectionGone;
+    }
     Error::Protocol(format!("{status}: {}", truncate(body, 500)))
 }
 
@@ -734,6 +742,30 @@ END:VCALENDAR
     }
 
     #[test]
+    fn a_404_is_the_collection_being_gone() {
+        // Unlinking removes the calendar while a sync task is still running
+        // against it. As a Protocol error this logged at ERROR, so pressing
+        // Disconnect produced a burst of errors describing the thing that
+        // had just been asked for.
+        assert!(matches!(
+            classify(StatusCode::NOT_FOUND, ""),
+            Error::CollectionGone
+        ));
+    }
+
+    #[test]
+    fn other_404_adjacent_statuses_stay_generic() {
+        for s in [
+            StatusCode::GONE,
+            StatusCode::BAD_REQUEST,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::CONFLICT,
+        ] {
+            assert!(matches!(classify(s, ""), Error::Protocol(_)), "{s}");
+        }
+    }
+
+    #[test]
     fn other_403s_stay_generic() {
         let body = concat!(
             r#"<D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#,
@@ -862,6 +894,38 @@ END:VCALENDAR
             },
         )
         .expect("builds")
+    }
+
+    /// The distinction the new variant rests on, through reqwest rather
+    /// than asserted about the source: a missing *object* is answered before
+    /// `classify` ever sees the status, so a 404 reaching it is the
+    /// collection. If that stops being true, one deleted event reads as the
+    /// whole calendar having vanished and the bridge stops reporting a real
+    /// failure.
+    #[tokio::test]
+    async fn a_missing_object_is_not_the_collection_being_gone() {
+        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                        Connection: close\r\n\r\n";
+        let (base, server) = one_shot(response).await;
+        let got = client_for(base).get("/calendars/alice/work/ev1.ics").await;
+        assert!(
+            matches!(got, Ok(None)),
+            "a missing event was read as the collection being gone: {got:?}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_404_on_the_collection_is_collection_gone() {
+        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                        Connection: close\r\n\r\n";
+        let (base, server) = one_shot(response).await;
+        let got = client_for(base).sync("/calendars/alice/work/", None).await;
+        assert!(
+            matches!(got, Err(Error::CollectionGone)),
+            "expected CollectionGone, got {got:?}"
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

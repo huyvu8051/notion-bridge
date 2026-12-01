@@ -29,6 +29,18 @@ pub enum Error {
     /// whose calendar had stopped was told nothing.
     #[error("notion refused the token: {0}")]
     Unauthorized(String),
+    /// The collection is not there. Its own variant because it is the one
+    /// failure that is routinely *expected*: unlinking removes the calendar,
+    /// and the sync task for it keeps running until the supervisor's next
+    /// re-read notices the link is gone. Folded into `Protocol` it logged at
+    /// ERROR, so a person pressing Disconnect produced a burst of errors
+    /// describing the thing they had just asked for.
+    ///
+    /// Not a reason to stop: the supervisor restarts a task that returns, so
+    /// stopping here would be respawned a minute later and fail the same way
+    /// with the same noise.
+    #[error("the collection is gone")]
+    CollectionGone,
     #[error("transport: {0}")]
     Transport(String),
     #[error("unexpected response: {0}")]
