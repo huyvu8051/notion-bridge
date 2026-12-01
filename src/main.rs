@@ -49,6 +49,10 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
     let caldav_base = std::env::var("CALDAV_BASE_URL").unwrap_or_default();
+    // Where the per-account CalDAV passwords come from now. The portal used
+    // to hold them in a column the bridge read directly; caldav-rs is the
+    // single copy since that column was dropped. See caldav_admin.rs.
+    let caldav_admin = notion_bridge::caldav_admin::CaldavAdmin::from_env();
 
     let links = match &portal {
         // Not fatal, and this took a crash loop to get right. The supervisor
@@ -57,13 +61,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         // reason to exit. So the bridge died repeatedly because a *different*
         // service had not run its migration yet -- a dependency on the
         // portal's startup order that nothing in either service declares.
-        Some(pool) => match notion_bridge::link::from_portal(pool, &caldav_base).await {
-            Ok(links) => links,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read links at startup; retrying");
-                Vec::new()
+        Some(pool) => {
+            match notion_bridge::link::from_portal(pool, &caldav_base, caldav_admin.as_ref()).await
+            {
+                Ok(links) => links,
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not read links at startup; retrying");
+                    Vec::new()
+                }
             }
-        },
+        }
         None => notion_bridge::link::from_env()?,
     };
     if links.is_empty() && portal.is_none() {
@@ -104,7 +111,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(links = links.len(), "watching");
     tokio::select! {
-        _ = supervise(links, portal, caldav_base, store.clone()) => {}
+        _ = supervise(links, portal, caldav_base, caldav_admin, store.clone()) => {}
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
     }
     Ok(())
@@ -121,6 +128,7 @@ async fn supervise(
     initial: Vec<Link>,
     portal: Option<sqlx::PgPool>,
     caldav_base: String,
+    caldav_admin: Option<notion_bridge::caldav_admin::CaldavAdmin>,
     store: PgStore,
 ) {
     use std::collections::HashMap;
@@ -160,7 +168,8 @@ async fn supervise(
         tokio::time::sleep(Duration::from_secs(60)).await;
 
         if let Some(pool) = &portal {
-            match notion_bridge::link::from_portal(pool, &caldav_base).await {
+            match notion_bridge::link::from_portal(pool, &caldav_base, caldav_admin.as_ref()).await
+            {
                 Ok(fresh) => links = fresh,
                 // Kept running on the old set rather than torn down: the
                 // portal's database being briefly unreachable is not a reason

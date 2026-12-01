@@ -47,42 +47,77 @@ impl Link {
 /// - `token_invalid_since IS NULL` skips a connection Notion has refused.
 ///   Retrying a revoked grant achieves nothing and buries the real errors
 ///   under 401s; the portal already shows the user how to repair it.
-/// - the credential columns must both be present. An account that has
-///   signed in but never opened its page has no CalDAV password yet, so a
-///   link under it would authenticate as nobody and 401 every pass.
-pub async fn from_portal(pool: &sqlx::PgPool, caldav_base_url: &str) -> Result<Vec<Link>> {
+/// - `caldav_username` must be present. An account that has signed in but
+///   never opened its page has no principal yet, so a link under it would
+///   authenticate as nobody and 401 every pass.
+///
+/// The password is not in this query and cannot be: the portal dropped its
+/// copy in `0008_password_lives_in_caldav`, because caldav-rs stores the
+/// password rather than a digest and is therefore the one place that can
+/// answer for it. Selecting `a.caldav_password` is what this function did
+/// until that column was dropped underneath it, and the symptom was every
+/// re-read failing while the bridge went on using credentials it had cached
+/// before the rotation.
+///
+/// A link whose password cannot be read is dropped rather than carried with
+/// an empty one -- `CaldavConfig` with no password 401s, and a 401 every
+/// thirty seconds buries the errors that mean something.
+pub async fn from_portal(
+    pool: &sqlx::PgPool,
+    caldav_base_url: &str,
+    admin: Option<&crate::caldav_admin::CaldavAdmin>,
+) -> Result<Vec<Link>> {
     use sqlx::Row;
     let rows = sqlx::query(
         "SELECT l.caldav_calendar_uri, l.notion_parent_page, l.notion_database_id,
-                a.caldav_username, a.caldav_password,
+                a.caldav_username,
                 c.id AS connection_id, c.access_token
          FROM calendar_link l
          JOIN account a ON a.id = l.account_id
          JOIN notion_connection c ON c.id = l.notion_connection_id
          WHERE c.token_invalid_since IS NULL
            AND a.caldav_username IS NOT NULL
-           AND a.caldav_password IS NOT NULL
          ORDER BY l.created_at",
     )
     .fetch_all(pool)
     .await
     .map_err(|e| Error::Storage(e.to_string()))?;
 
+    let Some(admin) = admin else {
+        // Not an error with a stack trace, but not silence either: this is
+        // the configuration under which the bridge has links and syncs none
+        // of them.
+        if !rows.is_empty() {
+            tracing::warn!(
+                links = rows.len(),
+                "CALDAV_ADMIN_URL/TOKEN unset: no password can be read, so no link can sync"
+            );
+        }
+        return Ok(Vec::new());
+    };
+
+    let usernames: Vec<String> = rows.iter().map(|r| r.get("caldav_username")).collect();
+    let passwords = admin.passwords(&usernames).await;
+
     Ok(rows
         .into_iter()
-        .map(|r| Link {
-            calendar: CaldavConfig {
-                base_url: caldav_base_url.to_string(),
-                username: r.get("caldav_username"),
-                password: r.get("caldav_password"),
-                collection: r.get("caldav_calendar_uri"),
-            },
-            notion_token: r.get("access_token"),
-            notion_parent_page: r
-                .get::<Option<String>, _>("notion_parent_page")
-                .unwrap_or_default(),
-            notion_database_id: r.get("notion_database_id"),
-            connection_id: r.get("connection_id"),
+        .filter_map(|r| {
+            let username: String = r.get("caldav_username");
+            let password = passwords.get(&username)?.clone();
+            Some(Link {
+                calendar: CaldavConfig {
+                    base_url: caldav_base_url.to_string(),
+                    username,
+                    password,
+                    collection: r.get("caldav_calendar_uri"),
+                },
+                notion_token: r.get("access_token"),
+                notion_parent_page: r
+                    .get::<Option<String>, _>("notion_parent_page")
+                    .unwrap_or_default(),
+                notion_database_id: r.get("notion_database_id"),
+                connection_id: r.get("connection_id"),
+            })
         })
         .collect())
 }

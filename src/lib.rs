@@ -7,6 +7,7 @@
 
 pub mod bridge;
 pub mod caldav;
+pub mod caldav_admin;
 pub mod link;
 pub mod mapping;
 pub mod metrics;
