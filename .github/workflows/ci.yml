@@ -74,6 +74,71 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/huyvu8051/notion-bridge:latest
+          # Two tags, and only one of them is ever deployed.
+          #
+          # The sha tag is what the manifest points at: it names one build
+          # and never means anything else, so ArgoCD sees a real diff and
+          # Kubernetes has something to pull. `:latest` is kept for `docker
+          # run` by hand -- it is also exactly why deploys used to need a
+          # manual `rollout restart`, because a manifest pinned to a name
+          # that never changes gives ArgoCD nothing to notice.
+          tags: |
+            ghcr.io/huyvu8051/notion-bridge:latest
+            ghcr.io/huyvu8051/notion-bridge:sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Point the deployment at the image that was just built.
+      #
+      # This is the step that actually deploys. ArgoCD watches the infra repo
+      # and syncs automatically; until this commit lands it has nothing to
+      # sync, which is why a green build used to mean "the image exists",
+      # not "it is running". webcaldav ran a week-old build under a green CI
+      # badge for exactly this reason.
+      #
+      # Fails loudly without the token rather than skipping. A build that
+      # pushes an image and quietly does not deploy it is the failure this
+      # whole change exists to remove.
+      - name: Point the manifest at this image
+        env:
+          KEY: ${{ secrets.INFRA_DEPLOY_KEY }}
+          FILE: argocd/manifests/notion-bridge/deployment.yaml
+          IMAGE: ghcr.io/huyvu8051/notion-bridge
+        run: |
+          set -euo pipefail
+          # Checked for content, not just for being set. `gh secret set`
+          # without --body reads stdin, and a non-interactive shell hands it
+          # nothing -- which creates a secret that exists, lists fine, and is
+          # empty. That is how the first attempt at this failed.
+          if [ "${#KEY}" -lt 100 ]; then
+            echo "::error::INFRA_DEPLOY_KEY is missing or empty. The image is pushed but nothing will deploy it."
+            exit 1
+          fi
+          # A deploy key on the infra repo, not a PAT: it can write to that
+          # one repository and reach nothing else the account owns.
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/infra_key
+          chmod 600 ~/.ssh/infra_key
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/infra_key -o IdentitiesOnly=yes"
+          git clone --depth=1 git@github.com:huyvu8051/infra.git infra-writeback
+          cd infra-writeback
+          git config user.name  "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          # Retried: four repos share this file tree, and two finishing at
+          # once would otherwise race to a rejected push.
+          for attempt in 1 2 3 4 5; do
+            sed -i "s|image: $IMAGE:.*|image: $IMAGE:sha-$GITHUB_SHA|" "$FILE"
+            if git diff --quiet; then
+              echo "already at sha-$GITHUB_SHA"
+              exit 0
+            fi
+            git commit -qam "notion-bridge: deploy sha-$GITHUB_SHA"
+            if git push; then
+              exit 0
+            fi
+            echo "push rejected, rebasing (attempt $attempt)"
+            git pull --rebase --quiet
+          done
+          echo "::error::could not push the manifest update after 5 attempts"
+          exit 1
