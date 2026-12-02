@@ -190,7 +190,7 @@ async fn supervise(
 async fn run_link(link: Link, store: PgStore, portal: Option<sqlx::PgPool>) {
     let calendar_uri = link.calendar_uri().to_string();
     let connection_id = link.connection_id;
-    if let Err(e) = run_link_inner(link, store, &calendar_uri).await {
+    if let Err(e) = run_link_inner(link, store, &calendar_uri, portal.clone()).await {
         // A refused token is recorded where somebody will see it, not only
         // logged. The portal shows it and offers the reconnect; this loop is
         // simply the first to find out, and `from_portal` stops selecting
@@ -232,6 +232,10 @@ async fn run_link_inner(
     link: Link,
     store: PgStore,
     calendar_uri: &str,
+    // The portal's pool, for the sync log. Optional for the same reason the
+    // links are: the bridge still runs from the environment with no portal
+    // behind it, and then there is simply nowhere to write a log.
+    portal: Option<sqlx::PgPool>,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let calendar = CaldavClient::new(link.calendar.clone())?;
 
@@ -261,6 +265,7 @@ async fn run_link_inner(
             notion: &notion,
             store: &store,
             target: &target,
+            log: portal.as_ref(),
         };
         async move { bridge.apply(&change).await }
     };
@@ -272,8 +277,15 @@ async fn run_link_inner(
     // redeployed loses that change silently, with nothing to notice it by.
     let pull = async {
         loop {
-            if let Err(e) =
-                bridge::pull_from_notion(&notion, &calendar, &store, calendar_uri, &target).await
+            if let Err(e) = bridge::pull_from_notion(
+                &notion,
+                &calendar,
+                &store,
+                calendar_uri,
+                &target,
+                portal.as_ref(),
+            )
+            .await
             {
                 tracing::warn!(calendar = %calendar_uri, error = %e, "notion pass failed; retrying");
             }

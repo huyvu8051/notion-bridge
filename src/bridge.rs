@@ -14,9 +14,37 @@ pub struct Bridge<'a> {
     pub notion: &'a dyn Notion,
     pub store: &'a dyn Store,
     pub target: &'a NotionTarget,
+    /// Where to record what was done, for the portal to show. `None` in
+    /// tests and when the bridge runs without a portal: the log describes
+    /// the work, it is not part of it, so its absence changes nothing about
+    /// what gets synced.
+    pub log: Option<&'a sqlx::PgPool>,
 }
 
 impl Bridge<'_> {
+    /// One line in the portal's sync log. Swallows its own failures; see
+    /// `synclog`.
+    async fn note(
+        &self,
+        direction: &str,
+        action: crate::synclog::Action,
+        entry: crate::synclog::Entry<'_>,
+    ) {
+        crate::synclog::record(self.log, self.calendar_uri, direction, action, entry).await;
+        if matches!(action, crate::synclog::Action::Failed) {
+            return;
+        }
+        // Trimmed on the way out of a successful write. There is no
+        // scheduler here, and the only moment the table is known to have
+        // grown is the moment something was added to it.
+        crate::synclog::trim(
+            self.log,
+            self.calendar_uri,
+            crate::synclog::KEEP_PER_CALENDAR,
+        )
+        .await;
+    }
+
     pub async fn apply(&self, change: &Change) -> Result<()> {
         match &change.kind {
             ChangeKind::Present { ics, etag } => self.present(&change.href, ics, etag).await,
@@ -99,14 +127,33 @@ impl Bridge<'_> {
         // And this is the question: the UID lives on the page, so Notion can
         // be asked whether it already has one. That turns an API with no
         // request key into one that can be retried.
-        let page = match self.notion.find_by_uid(self.target, &fields.uid).await? {
+        let (page, action) = match self.notion.find_by_uid(self.target, &fields.uid).await? {
             Some(found) => {
                 tracing::info!(href, page = %found, "page already existed; adopting it");
                 self.notion.update_page(self.target, &found, fields).await?;
-                found
+                (found, crate::synclog::Action::Updated)
             }
-            None => self.notion.create_page(self.target, fields).await?,
+            None => (
+                self.notion.create_page(self.target, fields).await?,
+                crate::synclog::Action::Created,
+            ),
         };
+
+        // Recorded after the write, not before: this says what happened, and
+        // a row written first would claim a page that a failing call never
+        // made. `leave_a_trace_first` above is the opposite case and for the
+        // opposite reason -- it guards an API that cannot be asked twice.
+        self.note(
+            crate::synclog::CALENDAR_TO_NOTION,
+            action,
+            crate::synclog::Entry {
+                summary: Some(&fields.summary),
+                uid: Some(&fields.uid),
+                notion_page_id: Some(&page),
+                detail: None,
+            },
+        )
+        .await;
 
         self.store
             .put_link(&Link {
@@ -132,6 +179,19 @@ impl Bridge<'_> {
         }
         if let Some(page) = &link.notion_page_id {
             self.notion.archive_page(page).await?;
+            // No summary: the event is gone from the calendar and the title
+            // went with it. The uid is what is left to recognise it by, and
+            // the previous entries for this uid carry the name.
+            self.note(
+                crate::synclog::CALENDAR_TO_NOTION,
+                crate::synclog::Action::Deleted,
+                crate::synclog::Entry {
+                    uid: Some(&link.uid),
+                    notion_page_id: Some(page),
+                    ..Default::default()
+                },
+            )
+            .await;
         }
         // The row stays. A later change for the same href has to be
         // recognisable as a revival rather than a first sighting.
@@ -236,6 +296,7 @@ pub async fn pull_from_notion(
     store: &dyn Store,
     calendar_uri: &str,
     target: &NotionTarget,
+    log: Option<&sqlx::PgPool>,
 ) -> Result<()> {
     use tracing::Instrument;
 
@@ -250,7 +311,7 @@ pub async fn pull_from_notion(
         "otel.status_code" = tracing::field::Empty,
     );
     let started = std::time::Instant::now();
-    let (outcome, applied) = pull_pass(notion, calendar, store, calendar_uri, target)
+    let (outcome, applied) = pull_pass(notion, calendar, store, calendar_uri, target, log)
         .instrument(span)
         .await;
     crate::metrics::pass(
@@ -270,6 +331,7 @@ async fn pull_pass(
     store: &dyn Store,
     calendar_uri: &str,
     target: &NotionTarget,
+    log: Option<&sqlx::PgPool>,
 ) -> (Result<()>, u64) {
     let span = tracing::Span::current();
     let mut applied: u64 = 0;
@@ -298,6 +360,7 @@ async fn pull_pass(
             calendar,
             store,
             calendar_uri,
+            log,
         };
 
         let mut newest = since;
@@ -355,6 +418,8 @@ struct Pull<'a> {
     calendar: &'a dyn Calendar,
     store: &'a dyn Store,
     calendar_uri: &'a str,
+    /// The portal's pool, for the sync log. See `Bridge::log`.
+    log: Option<&'a sqlx::PgPool>,
 }
 
 async fn apply_notion_page(
@@ -371,6 +436,7 @@ async fn apply_notion_page(
         calendar,
         store,
         calendar_uri,
+        log,
     } = *ctx;
     // A page authored in Notion has no UID yet -- the column is only filled
     // by events that arrived from the calendar. Minting one here is what
@@ -480,6 +546,28 @@ async fn apply_notion_page(
         Some(new_etag),
     )
     .await?;
+
+    // Created when the calendar had nothing at this href, updated otherwise.
+    // `current` is what the calendar held before this write, which is the
+    // only thing here that can tell the two apart.
+    crate::synclog::record(
+        log,
+        calendar_uri,
+        crate::synclog::NOTION_TO_CALENDAR,
+        if current.is_none() {
+            crate::synclog::Action::Created
+        } else {
+            crate::synclog::Action::Updated
+        },
+        crate::synclog::Entry {
+            summary: Some(&fields.summary),
+            uid: Some(&fields.uid),
+            notion_page_id: Some(page_id),
+            detail: None,
+        },
+    )
+    .await;
+    crate::synclog::trim(log, calendar_uri, crate::synclog::KEEP_PER_CALENDAR).await;
     Ok(true)
 }
 

@@ -15,5 +15,6 @@ pub mod notion;
 pub mod ports;
 pub mod store;
 pub mod sync;
+pub mod synclog;
 pub mod telemetry;
 pub mod types;

@@ -81,6 +81,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         notion: &notion,
         store: &store,
         target: &target,
+        log: None,
     };
     let handler = |c: &notion_bridge::types::Change| {
         let c = c.clone();
@@ -89,6 +90,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             notion: bridge.notion,
             store: bridge.store,
             target: bridge.target,
+            log: None,
         };
         async move { bridge.apply(&c).await }
     };

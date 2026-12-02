@@ -165,6 +165,7 @@ async fn a_new_event_becomes_a_page_and_the_row_is_written_first() {
         notion: &notion,
         store: &store,
         target: &t,
+        log: None,
     };
     bridge
         .apply(&change("/a.ics", "u1", "Standup", "\"e1\""))
@@ -210,6 +211,7 @@ async fn an_interrupted_create_adopts_the_page_instead_of_making_a_second() {
         notion: &notion,
         store: &store,
         target: &t,
+        log: None,
     };
     bridge
         .apply(&change("/a.ics", "u1", "Standup", "\"e1\""))
@@ -253,6 +255,7 @@ async fn the_bridge_does_not_act_on_its_own_echo() {
         notion: &notion,
         store: &store,
         target: &t,
+        log: None,
     };
     bridge
         .apply(&change("/a.ics", "u1", "Standup", "\"mine\""))
@@ -279,6 +282,7 @@ async fn a_deletion_archives_and_the_row_outlives_it() {
         notion: &notion,
         store: &store,
         target: &t,
+        log: None,
     };
     bridge
         .apply(&change("/a.ics", "u1", "Standup", "\"e1\""))
@@ -323,6 +327,7 @@ async fn a_deletion_for_something_never_seen_is_not_an_error() {
         notion: &notion,
         store: &store,
         target: &t,
+        log: None,
     };
     bridge
         .apply(&Change {
@@ -344,6 +349,7 @@ async fn an_object_with_no_event_in_it_is_skipped_not_fatal() {
         notion: &notion,
         store: &store,
         target: &t,
+        log: None,
     };
     bridge
         .apply(&Change {
@@ -484,7 +490,7 @@ async fn a_page_with_no_event_yet_creates_one_on_the_calendar() {
         at("2026-01-02T10:00:00Z"),
     ));
 
-    pull_from_notion(&notion, &cal, &store, CAL, &t)
+    pull_from_notion(&notion, &cal, &store, CAL, &t, None)
         .await
         .unwrap();
 
@@ -527,10 +533,10 @@ async fn the_same_edit_seen_twice_is_applied_once() {
         at("2026-01-02T10:00:00Z"),
     ));
 
-    pull_from_notion(&notion, &cal, &store, CAL, &t)
+    pull_from_notion(&notion, &cal, &store, CAL, &t, None)
         .await
         .unwrap();
-    pull_from_notion(&notion, &cal, &store, CAL, &t)
+    pull_from_notion(&notion, &cal, &store, CAL, &t, None)
         .await
         .unwrap();
 
@@ -556,14 +562,14 @@ async fn an_edit_that_changes_nothing_is_not_written_back() {
         .unwrap()
         .push(("page-1".into(), f.clone(), at("2026-01-02T10:00:00Z")));
 
-    pull_from_notion(&notion, &cal, &store, CAL, &t)
+    pull_from_notion(&notion, &cal, &store, CAL, &t, None)
         .await
         .unwrap();
     assert_eq!(cal.puts.lock().unwrap().len(), 1);
 
     // Same content, later edit stamp: Notion was touched but nothing moved.
     notion.pages.lock().unwrap()[0].2 = at("2026-01-02T11:00:00Z");
-    pull_from_notion(&notion, &cal, &store, CAL, &t)
+    pull_from_notion(&notion, &cal, &store, CAL, &t, None)
         .await
         .unwrap();
     assert_eq!(
@@ -614,7 +620,7 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
         at("2026-01-02T10:00:00Z"),
     ));
 
-    pull_from_notion(&notion, &cal, &store, CAL, &t)
+    pull_from_notion(&notion, &cal, &store, CAL, &t, None)
         .await
         .unwrap();
 
@@ -651,7 +657,7 @@ async fn a_page_authored_in_notion_reaches_the_calendar() {
         .unwrap()
         .push(("page-xyz".into(), blank, at("2026-01-02T10:00:00Z")));
 
-    pull_from_notion(&notion, &cal, &store, CAL, &t)
+    pull_from_notion(&notion, &cal, &store, CAL, &t, None)
         .await
         .unwrap();
 

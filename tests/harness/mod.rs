@@ -520,6 +520,7 @@ impl Harness {
                 notion: &self.notion,
                 store,
                 target: &self.target,
+                log: None,
             };
             async move {
                 bridge.apply(&change).await?;
@@ -540,6 +541,7 @@ impl Harness {
             &self.db.store,
             &self.collection,
             &self.target,
+            None,
         )
         .await
     }
