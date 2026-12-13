@@ -14,7 +14,6 @@
 use std::time::Duration;
 
 use notion_bridge::bridge::{self, Bridge};
-use notion_bridge::caldav::CaldavClient;
 use notion_bridge::link::Link;
 use notion_bridge::notion::NotionClient;
 use notion_bridge::ports::Store;
@@ -237,7 +236,8 @@ async fn run_link_inner(
     // behind it, and then there is simply nowhere to write a log.
     portal: Option<sqlx::PgPool>,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let calendar = CaldavClient::new(link.calendar.clone())?;
+    let calendar = link.destination.connect()?;
+    let calendar = &*calendar;
 
     // The ids are handed to the client so a renamed column is matched by id
     // rather than by name. Without them -- a cold start -- a name is the only
@@ -279,7 +279,7 @@ async fn run_link_inner(
         loop {
             if let Err(e) = bridge::pull_from_notion(
                 &notion,
-                &calendar,
+                calendar,
                 &store,
                 calendar_uri,
                 &target,
@@ -295,7 +295,7 @@ async fn run_link_inner(
 
     tokio::select! {
         _ = notion_bridge::sync::run(
-            &calendar,
+            calendar,
             &store,
             calendar_uri,
             Duration::from_secs(30),

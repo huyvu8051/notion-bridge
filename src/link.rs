@@ -4,12 +4,53 @@
 //! these was a process-wide environment variable, which is why the bridge
 //! could serve exactly one of each.
 
-use crate::caldav::CaldavConfig;
-use crate::ports::{Error, Result};
+use crate::caldav::{CaldavClient, CaldavConfig};
+use crate::ports::{Calendar, Error, Result};
+
+/// What a link syncs against, on the side that is not Notion.
+///
+/// Configuration, not a built client. A link is a row read from the portal and
+/// building a client from it can fail on a bad credential; keeping the two
+/// apart is what lets `Link` stay `Clone + Debug`, and what lets that failure
+/// be reported against the link that caused it instead of taking down the
+/// process that holds all of them.
+///
+/// One variant today. It exists because a second one is the next piece of
+/// work -- see `experiments/google-caldav-probe.sh` -- and because the
+/// alternative was `calendar_uri()` reaching into a CalDAV collection path
+/// from a struct that is not supposed to know it is CalDAV.
+#[derive(Clone, Debug)]
+pub enum Destination {
+    Caldav(CaldavConfig),
+}
+
+impl Destination {
+    /// This link's identity. `sync_cursor`, `event_link` and `notion_target`
+    /// are all keyed by it, so it has to be stable for the life of the link
+    /// and unique across providers.
+    ///
+    /// CalDAV keeps the bare collection path it has always used. Giving it a
+    /// scheme prefix now would orphan every row already written under the old
+    /// form. A provider added later takes a prefix of its own -- `google:`
+    /// and a calendar id -- which cannot collide, because a collection path
+    /// always starts with `/`.
+    pub fn uri(&self) -> &str {
+        match self {
+            Destination::Caldav(c) => &c.collection,
+        }
+    }
+
+    /// Builds the client for this destination.
+    pub fn connect(&self) -> Result<Box<dyn Calendar>> {
+        match self {
+            Destination::Caldav(c) => Ok(Box::new(CaldavClient::new(c.clone())?)),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Link {
-    pub calendar: CaldavConfig,
+    pub destination: Destination,
     /// The Notion integration token for this link. Per link rather than per
     /// process: with OAuth, each account grants its own.
     pub notion_token: String,
@@ -35,7 +76,7 @@ impl Link {
     /// The calendar's collection path, which is this link's identity --
     /// `sync_cursor`, `event_link` and `notion_target` are all keyed by it.
     pub fn calendar_uri(&self) -> &str {
-        &self.calendar.collection
+        self.destination.uri()
     }
 }
 
@@ -105,12 +146,12 @@ pub async fn from_portal(
             let username: String = r.get("caldav_username");
             let password = passwords.get(&username)?.clone();
             Some(Link {
-                calendar: CaldavConfig {
+                destination: Destination::Caldav(CaldavConfig {
                     base_url: caldav_base_url.to_string(),
                     username,
                     password,
                     collection: r.get("caldav_calendar_uri"),
-                },
+                }),
                 notion_token: r.get("access_token"),
                 notion_parent_page: r
                     .get::<Option<String>, _>("notion_parent_page")
@@ -139,7 +180,7 @@ pub fn from_env() -> Result<Vec<Link>> {
         )
     })?;
     Ok(vec![Link {
-        calendar,
+        destination: Destination::Caldav(calendar),
         notion_token,
         notion_parent_page,
         notion_database_id: None,
