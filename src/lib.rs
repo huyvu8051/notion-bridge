@@ -8,6 +8,7 @@
 pub mod bridge;
 pub mod caldav;
 pub mod caldav_admin;
+pub mod google;
 pub mod link;
 pub mod mapping;
 pub mod metrics;

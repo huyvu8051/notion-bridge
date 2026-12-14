@@ -5,6 +5,7 @@
 //! could serve exactly one of each.
 
 use crate::caldav::{CaldavClient, CaldavConfig};
+use crate::google::{GoogleClient, GoogleConfig};
 use crate::ports::{Calendar, Error, Result};
 
 /// What a link syncs against, on the side that is not Notion.
@@ -15,13 +16,10 @@ use crate::ports::{Calendar, Error, Result};
 /// be reported against the link that caused it instead of taking down the
 /// process that holds all of them.
 ///
-/// One variant today. It exists because a second one is the next piece of
-/// work -- see `experiments/google-caldav-probe.sh` -- and because the
-/// alternative was `calendar_uri()` reaching into a CalDAV collection path
-/// from a struct that is not supposed to know it is CalDAV.
 #[derive(Clone, Debug)]
 pub enum Destination {
     Caldav(CaldavConfig),
+    Google(GoogleConfig),
 }
 
 impl Destination {
@@ -29,14 +27,17 @@ impl Destination {
     /// are all keyed by it, so it has to be stable for the life of the link
     /// and unique across providers.
     ///
-    /// CalDAV keeps the bare collection path it has always used. Giving it a
-    /// scheme prefix now would orphan every row already written under the old
-    /// form. A provider added later takes a prefix of its own -- `google:`
-    /// and a calendar id -- which cannot collide, because a collection path
-    /// always starts with `/`.
+    /// CalDAV keeps the bare collection path it has always used -- giving it
+    /// a scheme prefix now would orphan every row already written under the
+    /// old form. Google uses its calendar id as-is, and the two cannot
+    /// collide: a CalDAV collection path always starts with `/` and a Google
+    /// calendar id never does. A third provider whose ids could start with a
+    /// slash would need a prefix, and would have to introduce one without
+    /// disturbing these.
     pub fn uri(&self) -> &str {
         match self {
             Destination::Caldav(c) => &c.collection,
+            Destination::Google(g) => &g.calendar_id,
         }
     }
 
@@ -44,6 +45,7 @@ impl Destination {
     pub fn connect(&self) -> Result<Box<dyn Calendar>> {
         match self {
             Destination::Caldav(c) => Ok(Box::new(CaldavClient::new(c.clone())?)),
+            Destination::Google(g) => Ok(Box::new(GoogleClient::new(g.clone())?)),
         }
     }
 }
