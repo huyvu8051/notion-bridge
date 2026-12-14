@@ -10,6 +10,22 @@ use async_trait::async_trait;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Which side of a link refused a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Notion,
+    Google,
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Provider::Notion => "notion",
+            Provider::Google => "google",
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The stored sync token is no longer one the server recognises. RFC 6578
@@ -18,8 +34,9 @@ pub enum Error {
     /// a bridge gets stuck forever after a collection is recreated.
     #[error("sync token rejected; a full resync is required")]
     SyncTokenInvalid,
-    /// Notion refused the token: revoked in the workspace's Connections
-    /// settings, or the integration removed.
+    /// A grant was refused: revoked in Notion's Connections settings, or
+    /// revoked in the Google account's permissions, or the integration
+    /// removed.
     ///
     /// Its own variant because it is the one failure with a user-facing
     /// repair and no amount of retrying fixes it -- everything else here is
@@ -27,8 +44,14 @@ pub enum Error {
     /// indistinguishable from a malformed response, and the sync loop
     /// retried a dead grant every thirty seconds forever while the person
     /// whose calendar had stopped was told nothing.
-    #[error("notion refused the token: {0}")]
-    Unauthorized(String),
+    ///
+    /// It names the provider because a link has two grants behind it and the
+    /// repair differs. Without this the bridge could only know that
+    /// *something* was refused, and marking the wrong row would tell someone
+    /// their Notion connection was dead while the one that actually failed
+    /// kept being retried.
+    #[error("{0} refused the token: {1}")]
+    Unauthorized(Provider, String),
     /// The collection is not there. Its own variant because it is the one
     /// failure that is routinely *expected*: unlinking removes the calendar,
     /// and the sync task for it keeps running until the supervisor's next

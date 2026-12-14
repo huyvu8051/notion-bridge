@@ -981,7 +981,7 @@ fn api_error(status: u16, body: &Value) -> Error {
     if status == 429 || status >= 500 {
         Error::Transport(text)
     } else if status == 401 {
-        Error::Unauthorized(text)
+        Error::Unauthorized(crate::ports::Provider::Notion, text)
     } else {
         Error::Protocol(text)
     }

@@ -688,7 +688,13 @@ fn a_refused_token_is_distinguishable_from_a_bad_response() {
     use serde_json::json;
 
     let body = json!({ "code": "unauthorized", "message": "API token is invalid." });
-    assert!(matches!(api_error(401, &body), Error::Unauthorized(_)));
+    // Which provider, not merely that something was refused: the bridge
+    // records the refusal against one of two tables and naming the wrong one
+    // tells somebody the healthy grant is the broken one.
+    assert!(matches!(
+        api_error(401, &body),
+        Error::Unauthorized(notion_bridge::ports::Provider::Notion, _)
+    ));
 
     // The neighbours stay where they were.
     assert!(matches!(api_error(400, &body), Error::Protocol(_)));

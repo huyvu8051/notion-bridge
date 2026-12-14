@@ -31,28 +31,53 @@
 //! other calendar systems will have seen.
 
 use crate::mapping;
-use crate::ports::{Calendar, Error, Result};
+use crate::ports::{Calendar, Error, Provider, Result};
 use crate::types::{Change, ChangeKind, EventFields, SyncBatch};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 const API: &str = "https://www.googleapis.com/calendar/v3";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// Minted tokens are good for an hour. Refreshing a minute early costs one
+/// request and removes the race where a token passes the check here and
+/// expires in flight.
+const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct GoogleConfig {
     /// The calendar to sync, e.g. `someone@gmail.com` or a secondary
     /// calendar's id. Not the display name: those are not unique.
     pub calendar_id: String,
-    /// A bearer token. Refreshing it is the caller's job -- see the note in
-    /// `connect()`.
-    pub access_token: String,
+    /// The long-lived half of the grant, from `google_connection`.
+    ///
+    /// No access token is carried or stored. They last an hour, so a
+    /// persisted one would be wrong more often than right, and it would be a
+    /// second place to invalidate when a grant is revoked.
+    pub refresh_token: String,
+    /// The app's own credentials, the same for every link. From the
+    /// environment rather than the portal: they identify the bridge, not the
+    /// person.
+    pub client_id: String,
+    pub client_secret: String,
+    /// The `google_connection` row, so a refusal is recorded against the
+    /// right grant. `None` for a config built outside the portal.
+    pub connection_id: Option<i64>,
 }
 
 pub struct GoogleClient {
     http: reqwest::Client,
     cfg: GoogleConfig,
+    /// The current access token and the moment it stops being usable.
+    ///
+    /// A mutex rather than a lock-free cell because the refresh must happen
+    /// once: both sync directions run concurrently against one client, and
+    /// two simultaneous refreshes would spend two of the grant's requests to
+    /// arrive at the same answer.
+    token: Mutex<Option<(String, Instant)>>,
 }
 
 fn transport(e: impl std::fmt::Display) -> Error {
@@ -65,7 +90,57 @@ impl GoogleClient {
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(transport)?;
-        Ok(Self { http, cfg })
+        Ok(Self {
+            http,
+            cfg,
+            token: Mutex::new(None),
+        })
+    }
+
+    /// A usable access token, minting one if the held token is missing or
+    /// near its end.
+    ///
+    /// `invalid_grant` is the one answer that no amount of retrying fixes:
+    /// the user revoked access, changed their password, or let an unverified
+    /// app's refresh token lapse. It becomes `Unauthorized`, which stops the
+    /// link and records the refusal where the owner will see it. Every other
+    /// failure here is transient and stays transient.
+    async fn access_token(&self) -> Result<String> {
+        let mut held = self.token.lock().await;
+        if let Some((t, until)) = held.as_ref() {
+            if Instant::now() < *until {
+                return Ok(t.clone());
+            }
+        }
+
+        let resp = self
+            .http
+            .post(TOKEN_URL)
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", self.cfg.refresh_token.as_str()),
+                ("client_id", self.cfg.client_id.as_str()),
+                ("client_secret", self.cfg.client_secret.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(transport)?;
+
+        let status = resp.status();
+        let body: Value = resp.json().await.map_err(transport)?;
+
+        if !status.is_success() {
+            return Err(refresh_failure(status.as_u16(), &body));
+        }
+
+        let token = body["access_token"]
+            .as_str()
+            .ok_or_else(|| Error::Protocol("token response carried no access_token".into()))?
+            .to_string();
+        let lifetime = Duration::from_secs(body["expires_in"].as_u64().unwrap_or(3600));
+        let until = Instant::now() + lifetime.saturating_sub(EXPIRY_MARGIN);
+        *held = Some((token.clone(), until));
+        Ok(token)
     }
 
     fn events_url(&self) -> String {
@@ -79,10 +154,11 @@ impl GoogleClient {
         format!("{}/{}", self.events_url(), urlencode(id))
     }
 
-    fn req(&self, m: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
-        self.http
+    async fn req(&self, m: reqwest::Method, url: &str) -> Result<reqwest::RequestBuilder> {
+        Ok(self
+            .http
             .request(m, url)
-            .bearer_auth(&self.cfg.access_token)
+            .bearer_auth(self.access_token().await?))
     }
 }
 
@@ -141,6 +217,7 @@ impl Calendar for GoogleClient {
 
             let resp = self
                 .req(reqwest::Method::GET, &self.events_url())
+                .await?
                 .query(&q)
                 .send()
                 .await
@@ -184,6 +261,7 @@ impl Calendar for GoogleClient {
     async fn get(&self, href: &str) -> Result<Option<(String, String)>> {
         let resp = self
             .req(reqwest::Method::GET, &self.event_url(href))
+            .await?
             .send()
             .await
             .map_err(transport)?;
@@ -222,12 +300,14 @@ impl Calendar for GoogleClient {
         let resp = match if_match {
             None => {
                 self.req(reqwest::Method::POST, &self.events_url())
+                    .await?
                     .json(&body)
                     .send()
                     .await
             }
             Some(tag) => {
                 self.req(reqwest::Method::PATCH, &self.event_url(href))
+                    .await?
                     .header(reqwest::header::IF_MATCH, tag)
                     .json(&body)
                     .send()
@@ -249,7 +329,9 @@ impl Calendar for GoogleClient {
     }
 
     async fn delete(&self, href: &str, if_match: Option<&str>) -> Result<()> {
-        let mut r = self.req(reqwest::Method::DELETE, &self.event_url(href));
+        let mut r = self
+            .req(reqwest::Method::DELETE, &self.event_url(href))
+            .await?;
         if let Some(tag) = if_match {
             r = r.header(reqwest::header::IF_MATCH, tag);
         }
@@ -264,6 +346,29 @@ impl Calendar for GoogleClient {
         }
         Err(Error::Protocol(format!("events.delete: {}", resp.status())))
     }
+}
+
+/// Classifies a failed token refresh.
+///
+/// Google answers `400` both for a grant that is dead and for a request that
+/// was malformed, so the status alone cannot tell them apart. The `error`
+/// field is what separates "stop, and tell the owner" from "try again in
+/// thirty seconds" -- and getting that wrong in either direction is costly:
+/// retrying a revoked grant forever leaves somebody's calendar silently
+/// stopped, while treating a transient blip as revocation unlinks a working
+/// connection.
+fn refresh_failure(status: u16, body: &Value) -> Error {
+    let kind = body["error"].as_str().unwrap_or_default();
+    if kind == "invalid_grant" {
+        return Error::Unauthorized(
+            Provider::Google,
+            body["error_description"]
+                .as_str()
+                .unwrap_or("refresh token rejected")
+                .to_string(),
+        );
+    }
+    Error::Transport(format!("token refresh: {status} {kind}"))
 }
 
 fn etag_of(ev: &Value) -> Result<String> {
@@ -491,6 +596,31 @@ mod tests {
         // end defaults to start rather than being omitted: Google rejects an
         // event with no end.
         assert_eq!(body["end"]["dateTime"], json!("2026-12-14T02:00:00Z"));
+    }
+
+    #[test]
+    fn a_revoked_grant_stops_the_link_rather_than_being_retried() {
+        let body = json!({
+            "error": "invalid_grant",
+            "error_description": "Token has been expired or revoked."
+        });
+        match refresh_failure(400, &body) {
+            Error::Unauthorized(Provider::Google, d) => assert!(d.contains("revoked")),
+            other => panic!("expected an unauthorized for google, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_transient_refresh_failure_is_not_mistaken_for_revocation() {
+        // Same 400 Google uses for a dead grant. Treating this as revocation
+        // would unlink a working connection on a passing blip.
+        let body = json!({ "error": "slow_down" });
+        assert!(matches!(refresh_failure(400, &body), Error::Transport(_)));
+        // And a 500 carries no error field at all.
+        assert!(matches!(
+            refresh_failure(500, &json!({})),
+            Error::Transport(_)
+        ));
     }
 
     #[test]

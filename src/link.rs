@@ -41,6 +41,17 @@ impl Destination {
         }
     }
 
+    /// The `google_connection` row behind this destination, if it has one.
+    ///
+    /// A refusal has to be written against the grant that was refused, and
+    /// the Notion grant is recorded elsewhere on the `Link`.
+    pub fn google_connection_id(&self) -> Option<i64> {
+        match self {
+            Destination::Caldav(_) => None,
+            Destination::Google(g) => g.connection_id,
+        }
+    }
+
     /// Builds the client for this destination.
     pub fn connect(&self) -> Result<Box<dyn Calendar>> {
         match self {
@@ -109,17 +120,25 @@ pub async fn from_portal(
     pool: &sqlx::PgPool,
     caldav_base_url: &str,
     admin: Option<&crate::caldav_admin::CaldavAdmin>,
+    // The bridge's own Google OAuth client id and secret. They identify this
+    // application to Google and are the same for every link, which is why
+    // they arrive from the environment rather than from a row.
+    google_app: (&str, &str),
 ) -> Result<Vec<Link>> {
     use sqlx::Row;
     let rows = sqlx::query(
         "SELECT l.caldav_calendar_uri, l.notion_parent_page, l.notion_database_id,
+                l.google_calendar_id,
                 a.caldav_username,
-                c.id AS connection_id, c.access_token
+                c.id AS connection_id, c.access_token,
+                g.id AS google_connection_id, g.refresh_token
          FROM calendar_link l
          JOIN account a ON a.id = l.account_id
          JOIN notion_connection c ON c.id = l.notion_connection_id
+         LEFT JOIN google_connection g ON g.id = l.google_connection_id
          WHERE c.token_invalid_since IS NULL
-           AND a.caldav_username IS NOT NULL
+           AND (l.google_connection_id IS NULL OR g.token_invalid_since IS NULL)
+           AND (l.caldav_calendar_uri IS NULL OR a.caldav_username IS NOT NULL)
          ORDER BY l.created_at",
     )
     .fetch_all(pool)
@@ -139,21 +158,41 @@ pub async fn from_portal(
         return Ok(Vec::new());
     };
 
-    let usernames: Vec<String> = rows.iter().map(|r| r.get("caldav_username")).collect();
+    // Only the CalDAV links need one, and a Google row's username is NULL.
+    let usernames: Vec<String> = rows
+        .iter()
+        .filter(|r| r.get::<Option<String>, _>("caldav_calendar_uri").is_some())
+        .map(|r| r.get("caldav_username"))
+        .collect();
     let passwords = admin.passwords(&usernames).await;
 
     Ok(rows
         .into_iter()
         .filter_map(|r| {
-            let username: String = r.get("caldav_username");
-            let password = passwords.get(&username)?.clone();
-            Some(Link {
-                destination: Destination::Caldav(CaldavConfig {
-                    base_url: caldav_base_url.to_string(),
-                    username,
-                    password,
-                    collection: r.get("caldav_calendar_uri"),
+            let destination = match r.get::<Option<String>, _>("google_calendar_id") {
+                Some(calendar_id) => Destination::Google(GoogleConfig {
+                    calendar_id,
+                    refresh_token: r.get("refresh_token"),
+                    client_id: google_app.0.to_string(),
+                    client_secret: google_app.1.to_string(),
+                    connection_id: r.get("google_connection_id"),
                 }),
+                None => {
+                    // A CalDAV link needs a password the portal does not
+                    // hold; a Google link needs none, which is why the
+                    // lookup is here rather than around the whole row.
+                    let username: String = r.get("caldav_username");
+                    let password = passwords.get(&username)?.clone();
+                    Destination::Caldav(CaldavConfig {
+                        base_url: caldav_base_url.to_string(),
+                        username,
+                        password,
+                        collection: r.get("caldav_calendar_uri"),
+                    })
+                }
+            };
+            Some(Link {
+                destination,
                 notion_token: r.get("access_token"),
                 notion_parent_page: r
                     .get::<Option<String>, _>("notion_parent_page")
@@ -200,14 +239,29 @@ pub fn from_env() -> Result<Vec<Link>> {
 /// `WHERE token_invalid_since IS NULL` so the recorded time is when it first
 /// failed rather than when it was last retried, which is the difference
 /// between "stale since Tuesday" and "stale since just now" on every pass.
-pub async fn mark_refused(pool: &sqlx::PgPool, connection_id: i64) -> Result<()> {
-    sqlx::query(
-        "UPDATE notion_connection SET token_invalid_since = now()
-         WHERE id = $1 AND token_invalid_since IS NULL",
-    )
-    .bind(connection_id)
-    .execute(pool)
-    .await
-    .map_err(|e| Error::Storage(e.to_string()))?;
+pub async fn mark_refused(
+    pool: &sqlx::PgPool,
+    provider: crate::ports::Provider,
+    connection_id: i64,
+) -> Result<()> {
+    // Two tables with the same column rather than one shared table: the
+    // grants have different shapes -- Notion holds an access token that does
+    // not expire, Google a refresh token that mints short ones -- and the
+    // only thing they have in common is this timestamp.
+    let sql = match provider {
+        crate::ports::Provider::Notion => {
+            "UPDATE notion_connection SET token_invalid_since = now()
+             WHERE id = $1 AND token_invalid_since IS NULL"
+        }
+        crate::ports::Provider::Google => {
+            "UPDATE google_connection SET token_invalid_since = now()
+             WHERE id = $1 AND token_invalid_since IS NULL"
+        }
+    };
+    sqlx::query(sql)
+        .bind(connection_id)
+        .execute(pool)
+        .await
+        .map_err(|e| Error::Storage(e.to_string()))?;
     Ok(())
 }

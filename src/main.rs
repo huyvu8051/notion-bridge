@@ -38,6 +38,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // links come from what people have linked in the portal, without it from
     // the environment, which is what the bridge has always done and what the
     // current deployment still uses.
+    // The bridge's own Google OAuth credentials, shared by every Google link.
+    // Absent is not a startup failure: a deployment with only CalDAV links
+    // has no use for them, and refusing to start would take those links down
+    // over a feature they do not use. A Google link without them fails at its
+    // first refresh, which is where the error names what is missing.
+    let google_app = (
+        std::env::var("GOOGLE_CLIENT_ID").unwrap_or_default(),
+        std::env::var("GOOGLE_CLIENT_SECRET").unwrap_or_default(),
+    );
+
     let portal = match std::env::var("PORTAL_DATABASE_URL") {
         Ok(url) if !url.is_empty() => Some(
             sqlx::postgres::PgPoolOptions::new()
@@ -61,7 +71,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         // service had not run its migration yet -- a dependency on the
         // portal's startup order that nothing in either service declares.
         Some(pool) => {
-            match notion_bridge::link::from_portal(pool, &caldav_base, caldav_admin.as_ref()).await
+            match notion_bridge::link::from_portal(
+                pool,
+                &caldav_base,
+                caldav_admin.as_ref(),
+                (&google_app.0, &google_app.1),
+            )
+            .await
             {
                 Ok(links) => links,
                 Err(e) => {
@@ -110,7 +126,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(links = links.len(), "watching");
     tokio::select! {
-        _ = supervise(links, portal, caldav_base, caldav_admin, store.clone()) => {}
+        _ = supervise(links, portal, caldav_base, caldav_admin, store.clone(), google_app.clone()) => {}
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
     }
     Ok(())
@@ -129,6 +145,7 @@ async fn supervise(
     caldav_base: String,
     caldav_admin: Option<notion_bridge::caldav_admin::CaldavAdmin>,
     store: PgStore,
+    google_app: (String, String),
 ) {
     use std::collections::HashMap;
     let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
@@ -167,7 +184,13 @@ async fn supervise(
         tokio::time::sleep(Duration::from_secs(60)).await;
 
         if let Some(pool) = &portal {
-            match notion_bridge::link::from_portal(pool, &caldav_base, caldav_admin.as_ref()).await
+            match notion_bridge::link::from_portal(
+                pool,
+                &caldav_base,
+                caldav_admin.as_ref(),
+                (&google_app.0, &google_app.1),
+            )
+            .await
             {
                 Ok(fresh) => links = fresh,
                 // Kept running on the old set rather than torn down: the
@@ -189,42 +212,52 @@ async fn supervise(
 async fn run_link(link: Link, store: PgStore, portal: Option<sqlx::PgPool>) {
     let calendar_uri = link.calendar_uri().to_string();
     let connection_id = link.connection_id;
+    let google_connection_id = link.destination.google_connection_id();
     if let Err(e) = run_link_inner(link, store, &calendar_uri, portal.clone()).await {
         // A refused token is recorded where somebody will see it, not only
         // logged. The portal shows it and offers the reconnect; this loop is
         // simply the first to find out, and `from_portal` stops selecting
         // the link on the next pass so it is not retried forever.
-        if refused(e.as_ref()) {
-            if let (Some(pool), Some(id)) = (portal.as_ref(), connection_id) {
-                if let Err(e) = notion_bridge::link::mark_refused(pool, id).await {
+        if let Some(provider) = refused(e.as_ref()) {
+            let id = match provider {
+                notion_bridge::ports::Provider::Notion => connection_id,
+                notion_bridge::ports::Provider::Google => google_connection_id,
+            };
+            if let (Some(pool), Some(id)) = (portal.as_ref(), id) {
+                if let Err(e) = notion_bridge::link::mark_refused(pool, provider, id).await {
                     tracing::warn!(error = %e, "could not record the refusal");
                 }
             }
-            tracing::warn!(calendar = %calendar_uri, error = %e, "notion refused this grant");
+            tracing::warn!(calendar = %calendar_uri, %provider, error = %e, "grant refused");
             return;
         }
         tracing::error!(calendar = %calendar_uri, error = %e, "link stopped");
     }
 }
 
-/// Whether a boxed error is Notion refusing the token.
+/// Which grant, if any, a boxed error says was refused.
 ///
 /// By downcast rather than by matching a string: the error crosses a
 /// `Box<dyn Error>` on the way out of `run_link_inner`, and matching on the
 /// message would break the first time the wording changed -- silently, which
 /// is the whole failure mode this is here to end.
-fn refused(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+///
+/// It returns the provider rather than a bool because a link has two grants
+/// behind it. Marking the wrong row would tell somebody their Notion
+/// connection was dead while the one that actually failed kept being retried.
+fn refused(
+    e: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<notion_bridge::ports::Provider> {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = cur {
-        if matches!(
-            err.downcast_ref::<notion_bridge::ports::Error>(),
-            Some(notion_bridge::ports::Error::Unauthorized(_))
-        ) {
-            return true;
+        if let Some(notion_bridge::ports::Error::Unauthorized(p, _)) =
+            err.downcast_ref::<notion_bridge::ports::Error>()
+        {
+            return Some(*p);
         }
         cur = err.source();
     }
-    false
+    None
 }
 
 async fn run_link_inner(
