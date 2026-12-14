@@ -111,6 +111,30 @@ impl Link {
 /// - `caldav_username` must be present, for a CalDAV target. An account that
 ///   has signed in but never opened its page has no principal yet, so a link
 ///   under it would authenticate as nobody and 401 every pass.
+/// - `s.kind = 'notion_database'` because that is the only source this bridge
+///   knows how to read. The portal lets a Google calendar be recorded as a
+///   source -- the schema allows it and the page offers to connect it -- and
+///   carrying it needs a calendar-to-calendar adapter that does not exist.
+///   Filtered here rather than skipped in the loop: a row this bridge cannot
+///   carry should not be counted among the links it has.
+/// - `p.receives_new`, which is the one pair per calendar that carries the
+///   calendar-to-source direction -- and, for now, the only one carried at
+///   all.
+///
+///   The portal can record several sources filling one calendar; this
+///   bridge cannot yet run them, and the reason is in its own schema rather
+///   than in a policy. `sync_cursor.collection` is a PRIMARY KEY,
+///   `event_link` is keyed `(calendar_uri, href)`, and `notion_target` has a
+///   unique index on `calendar_uri`. Two sources on one calendar would share
+///   one cursor and overwrite each other's token, and the calendar-to-Notion
+///   pass would see the other source's events as new and copy them back.
+///   Not duplicates -- cross-contamination, compounding every thirty
+///   seconds.
+///
+///   Making it work means re-keying those three tables by the pair instead
+///   of by the calendar. Until then the extra pairs are recorded and inert,
+///   and the portal says so on the row rather than leaving somebody to
+///   notice.
 ///
 /// The password is not in this query and cannot be: the portal does not store
 /// one. caldav-rs keeps the password rather than a digest and is therefore the
@@ -145,9 +169,11 @@ pub async fn from_portal(
            JOIN account  a ON a.id = p.account_id
            JOIN notion_connection nc ON nc.id = s.notion_connection_id
            LEFT JOIN google_connection gc ON gc.id = t.google_connection_id
-          WHERE nc.token_invalid_since IS NULL
+          WHERE s.kind = 'notion_database'
+            AND nc.token_invalid_since IS NULL
             AND (t.kind <> 'google_calendar' OR gc.token_invalid_since IS NULL)
             AND (t.kind <> 'caldav_calendar' OR a.caldav_username IS NOT NULL)
+            AND p.receives_new
           ORDER BY p.created_at, p.id",
     )
     .fetch_all(pool)
