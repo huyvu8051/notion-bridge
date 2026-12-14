@@ -982,6 +982,13 @@ fn api_error(status: u16, body: &Value) -> Error {
         Error::Transport(text)
     } else if status == 401 {
         Error::Unauthorized(crate::ports::Provider::Notion, text)
+    } else if code == "validation_error" {
+        // Notion judged the content, not the request. Sending it again
+        // produces the same answer, so this has to leave the batch rather
+        // than stall it. Only `validation_error`: a 400 for a malformed
+        // request is our bug and should keep failing loudly until it is
+        // fixed.
+        Error::Rejected(text)
     } else {
         Error::Protocol(text)
     }
@@ -1693,13 +1700,41 @@ mod tests {
             .find_by_uid(&known_target(), "abc")
             .await
             .unwrap_err();
+        // `Rejected`, not `Protocol`, and the difference decides whether one
+        // bad event stops a calendar. Notion judged the content here; it will
+        // judge it the same way every time, so the sync loop skips it and
+        // records it rather than retrying the batch forever. A `Protocol`
+        // error is the opposite claim -- the response made no sense -- and
+        // that one should keep failing until somebody looks.
         match &err {
-            Error::Protocol(msg) => {
+            Error::Rejected(msg) => {
                 assert!(msg.contains("validation_error"), "{msg}");
                 assert!(msg.contains("400"), "{msg}");
             }
-            other => panic!("expected Protocol, got {other:?}"),
+            other => panic!("expected Rejected, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_four_hundred_that_is_not_a_validation_error_still_stops_the_pass() {
+        // The carve-out is `validation_error` and nothing else. A 400 for a
+        // malformed request is this bridge's bug, and skipping past it would
+        // hide a defect behind a tidy "skipped one event" warning.
+        let http = Fake::new(|_| Response {
+            status: 400,
+            body: json!({
+                "object": "error",
+                "status": 400,
+                "code": "invalid_request_url",
+                "message": "the url is not valid",
+            }),
+        });
+        let client = NotionClient::with_http(http, None);
+        let err = client
+            .find_by_uid(&known_target(), "abc")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
     }
 
     #[tokio::test]

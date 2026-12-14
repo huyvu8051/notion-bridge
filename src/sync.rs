@@ -24,6 +24,11 @@ const NO_TOKEN: &str = "";
 
 /// One pass. Returns how many changes were applied.
 ///
+/// "Applied" counts what went through. A change the provider rejects is
+/// skipped and not counted, so a pass that logs `changes=0` while the
+/// calendar is plainly busy is a question worth asking rather than a quiet
+/// success.
+///
 /// On `SyncTokenInvalid` the stored token is cleared and the pass is retried
 /// from nothing, exactly once -- which is what the server is asking for when
 /// it refuses a token. A second refusal with *no* token is not a stale token,
@@ -64,13 +69,36 @@ where
             Err(e) => return Err(e),
         };
 
-        let applied = batch.changes.len();
+        let mut applied = 0usize;
         for change in &batch.changes {
             // The first failure stops the pass with the token unmoved, so the
             // whole batch arrives again on the next one. Skipping ahead past
             // a change that did not apply is how a bridge loses an event and
             // never notices.
-            handler(change).await?;
+            //
+            // Except when the provider has judged the change itself and will
+            // judge it the same way forever. Then stopping is not caution,
+            // it is a deadlock: the token never moves, the batch returns,
+            // and the same row fails every thirty seconds while every change
+            // behind it waits. One event with its end before its start held
+            // a production calendar for hours exactly like this.
+            //
+            // So a rejection is skipped -- and logged with the href, which
+            // is the part that answers the comment above. The event is not
+            // lost quietly; it is named, in the log and in the sync log the
+            // portal shows, and everything behind it gets through.
+            match handler(change).await {
+                Ok(()) => applied += 1,
+                Err(Error::Rejected(why)) => {
+                    tracing::warn!(
+                        %collection,
+                        href = %change.href,
+                        reason = %why,
+                        "the provider refused this event; skipping it and carrying on"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
         store.set_token(collection, &batch.next_token).await?;
         return Ok(applied);
@@ -275,6 +303,7 @@ mod tests {
     struct Handler {
         seen: Mutex<Vec<String>>,
         fail_on: Option<String>,
+        reject_on: Option<String>,
     }
 
     impl Handler {
@@ -282,12 +311,23 @@ mod tests {
             Self {
                 seen: Mutex::new(Vec::new()),
                 fail_on: None,
+                reject_on: None,
             }
         }
         fn failing_on(href: &str) -> Self {
             Self {
                 seen: Mutex::new(Vec::new()),
                 fail_on: Some(href.to_string()),
+                reject_on: None,
+            }
+        }
+        /// The provider judged the content and will judge it the same way
+        /// forever -- an event whose end is before its start, say.
+        fn rejecting(href: &str) -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+                fail_on: None,
+                reject_on: Some(href.to_string()),
             }
         }
         fn seen(&self) -> Vec<String> {
@@ -300,8 +340,14 @@ mod tests {
             move |c: &Change| {
                 self.seen.lock().unwrap().push(c.href.clone());
                 let refuse = self.fail_on.as_deref() == Some(c.href.as_str());
+                let reject = self.reject_on.as_deref() == Some(c.href.as_str());
                 std::future::ready(if refuse {
                     Err(Error::Storage("Notion said no".into()))
+                } else if reject {
+                    Err(Error::Rejected(
+                        "notion HTTP 400 validation_error: start date must be before end date"
+                            .into(),
+                    ))
                 } else {
                     Ok(())
                 })
@@ -474,5 +520,49 @@ mod tests {
             .expect("syncs");
 
         assert_eq!(handler.seen(), vec!["/c/dead.ics"]);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_change_does_not_stop_the_ones_behind_it() {
+        // The deadlock this exists to break. One event whose end was before
+        // its start failed the whole pass; the token never moved, the same
+        // batch came back thirty seconds later, and it failed on the same
+        // event again -- for hours, while every change behind it waited.
+        let calendar = FakeCalendar::new(vec![Ok(batch(&["/a.ics", "/bad.ics", "/c.ics"], "s/1"))]);
+        let store = FakeStore::default();
+        let handler = Handler::rejecting("/bad.ics");
+
+        let n = sync_once(&calendar, &store, "/c/", &handler.as_fn())
+            .await
+            .expect("a rejected change is not a failed pass");
+
+        // Everything was offered, including the one behind the bad event.
+        assert_eq!(handler.seen(), vec!["/a.ics", "/bad.ics", "/c.ics"]);
+        // Two applied, not three: the count has to exclude what was skipped,
+        // or a pass that silently dropped everything reads as a busy one.
+        assert_eq!(n, 2);
+        // And the token moved, which is the whole point -- the batch must
+        // not come back.
+        assert_eq!(store.token_now().as_deref(), Some("s/1"));
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_failure_still_stops_the_pass() {
+        // The restraint the rejection case is carved out of. A transient
+        // failure -- Notion down, the network gone -- must leave the token
+        // alone so the batch is retried. Trading one deadlock for silent
+        // data loss would be the worse bug.
+        let calendar = FakeCalendar::new(vec![Ok(batch(&["/a.ics", "/bad.ics", "/c.ics"], "s/1"))]);
+        let store = FakeStore::default();
+        let handler = Handler::failing_on("/bad.ics");
+
+        let err = sync_once(&calendar, &store, "/c/", &handler.as_fn())
+            .await
+            .expect_err("a real failure is a failed pass");
+
+        assert!(matches!(err, Error::Storage(_)), "{err:?}");
+        // Stopped where it failed; `/c.ics` was never attempted.
+        assert_eq!(handler.seen(), vec!["/a.ics", "/bad.ics"]);
+        assert!(store.writes().is_empty(), "the token moved past a failure");
     }
 }

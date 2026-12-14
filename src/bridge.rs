@@ -78,7 +78,7 @@ impl Bridge<'_> {
             return Ok(());
         };
 
-        match existing {
+        let outcome = match existing {
             Some(link) if link.state == LinkState::Linked => {
                 let page = link.notion_page_id.clone().ok_or_else(|| {
                     Error::Storage(format!("link {href} is linked with no page id"))
@@ -103,7 +103,35 @@ impl Bridge<'_> {
                 }
                 self.create(href, &fields).await
             }
+        };
+
+        // A rejection is recorded here, against the event's own name, and
+        // then handed back for `sync_once` to skip.
+        //
+        // This is the half that makes skipping safe. The sync loop refuses
+        // to step over a change that failed, and rightly -- that is how a
+        // bridge loses an event silently. The exception is a change the
+        // provider will refuse forever, and the only reason it can be an
+        // exception is that it lands in the sync log the portal shows, with
+        // the summary somebody will recognise and the provider's own
+        // sentence about what is wrong with it.
+        //
+        // Without this the deadlock is merely traded for a disappearance.
+        if let Err(Error::Rejected(why)) = &outcome {
+            tracing::warn!(href, summary = %fields.summary, reason = %why, "refused by notion");
+            self.note(
+                crate::synclog::CALENDAR_TO_NOTION,
+                crate::synclog::Action::Failed,
+                crate::synclog::Entry {
+                    summary: Some(&fields.summary),
+                    uid: Some(&fields.uid),
+                    notion_page_id: None,
+                    detail: Some(why.clone()),
+                },
+            )
+            .await;
         }
+        outcome
     }
 
     async fn create(&self, href: &str, fields: &crate::types::EventFields) -> Result<()> {

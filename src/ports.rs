@@ -64,6 +64,28 @@ pub enum Error {
     /// with the same noise.
     #[error("the collection is gone")]
     CollectionGone,
+    /// The provider refused *this change* and will refuse it again.
+    ///
+    /// A validation error, not a fault: an event whose end is before its
+    /// start, a field the provider will not accept. Its own variant for the
+    /// same reason `Unauthorized` has one -- retrying never fixes it -- but
+    /// with the opposite consequence. `Unauthorized` stops the link;
+    /// this one must not stop anything, because the change that cannot
+    /// apply is one change and everything behind it in the batch is fine.
+    ///
+    /// Without this, a single malformed event took the whole collection
+    /// down: the pass failed on it, the sync token never advanced, the
+    /// batch arrived again thirty seconds later, and it failed on the same
+    /// event forever. One bad row, one calendar stopped, and nothing in the
+    /// product said which row.
+    ///
+    /// It carries the event so the skip can be recorded against something a
+    /// person recognises. A skip nobody can see is the thing `sync_once`'s
+    /// own comment warns about -- "how a bridge loses an event and never
+    /// notices" -- and the answer to that warning is not to refuse to skip,
+    /// it is to make the skip visible.
+    #[error("rejected: {0}")]
+    Rejected(String),
     #[error("transport: {0}")]
     Transport(String),
     #[error("unexpected response: {0}")]
