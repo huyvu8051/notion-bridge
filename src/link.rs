@@ -93,25 +93,31 @@ impl Link {
     }
 }
 
-/// Every link the portal has recorded that is fit to sync.
+/// Every pair the portal has recorded that is fit to sync.
+///
+/// The portal stores a `sync_pair` joining two `resource` rows: a Notion
+/// database on one side, a calendar on the other. Which provider the calendar
+/// belongs to is `resource.kind`, and the grant it is reached through hangs
+/// off the same row -- so adding a provider adds a kind and an arm here, not
+/// a pair of nullable columns on a table about linkage.
 ///
 /// The filtering is the interesting part, and each clause is a failure that
 /// would otherwise be silent:
 ///
-/// - `token_invalid_since IS NULL` skips a connection Notion has refused.
-///   Retrying a revoked grant achieves nothing and buries the real errors
-///   under 401s; the portal already shows the user how to repair it.
-/// - `caldav_username` must be present. An account that has signed in but
-///   never opened its page has no principal yet, so a link under it would
-///   authenticate as nobody and 401 every pass.
+/// - `token_invalid_since IS NULL` skips a grant the provider has refused.
+///   Retrying a revoked one achieves nothing and buries the real errors under
+///   401s; the portal already shows the user how to repair it. Both sides are
+///   checked, because either can be the dead one.
+/// - `caldav_username` must be present, for a CalDAV target. An account that
+///   has signed in but never opened its page has no principal yet, so a link
+///   under it would authenticate as nobody and 401 every pass.
 ///
-/// The password is not in this query and cannot be: the portal dropped its
-/// copy in `0008_password_lives_in_caldav`, because caldav-rs stores the
-/// password rather than a digest and is therefore the one place that can
-/// answer for it. Selecting `a.caldav_password` is what this function did
-/// until that column was dropped underneath it, and the symptom was every
-/// re-read failing while the bridge went on using credentials it had cached
-/// before the rotation.
+/// The password is not in this query and cannot be: the portal does not store
+/// one. caldav-rs keeps the password rather than a digest and is therefore the
+/// one place that can answer for it. Selecting `a.caldav_password` is what
+/// this function did until that column was dropped underneath it, and the
+/// symptom was every re-read failing while the bridge went on using
+/// credentials it had cached before the rotation.
 ///
 /// A link whose password cannot be read is dropped rather than carried with
 /// an empty one -- `CaldavConfig` with no password 401s, and a 401 every
@@ -127,19 +133,22 @@ pub async fn from_portal(
 ) -> Result<Vec<Link>> {
     use sqlx::Row;
     let rows = sqlx::query(
-        "SELECT l.caldav_calendar_uri, l.notion_parent_page, l.notion_database_id,
-                l.google_calendar_id,
+        "SELECT s.external_id AS notion_database_id,
+                t.kind        AS target_kind,
+                t.external_id AS target_external_id,
                 a.caldav_username,
-                c.id AS connection_id, c.access_token,
-                g.id AS google_connection_id, g.refresh_token
-         FROM calendar_link l
-         JOIN account a ON a.id = l.account_id
-         JOIN notion_connection c ON c.id = l.notion_connection_id
-         LEFT JOIN google_connection g ON g.id = l.google_connection_id
-         WHERE c.token_invalid_since IS NULL
-           AND (l.google_connection_id IS NULL OR g.token_invalid_since IS NULL)
-           AND (l.caldav_calendar_uri IS NULL OR a.caldav_username IS NOT NULL)
-         ORDER BY l.created_at",
+                nc.id AS notion_connection_id, nc.access_token,
+                gc.id AS google_connection_id, gc.refresh_token
+           FROM sync_pair p
+           JOIN resource s ON s.id = p.source_id
+           JOIN resource t ON t.id = p.target_id
+           JOIN account  a ON a.id = p.account_id
+           JOIN notion_connection nc ON nc.id = s.notion_connection_id
+           LEFT JOIN google_connection gc ON gc.id = t.google_connection_id
+          WHERE nc.token_invalid_since IS NULL
+            AND (t.kind <> 'google_calendar' OR gc.token_invalid_since IS NULL)
+            AND (t.kind <> 'caldav_calendar' OR a.caldav_username IS NOT NULL)
+          ORDER BY p.created_at, p.id",
     )
     .fetch_all(pool)
     .await
@@ -158,26 +167,27 @@ pub async fn from_portal(
         return Ok(Vec::new());
     };
 
-    // Only the CalDAV links need one, and a Google row's username is NULL.
+    // Only the CalDAV links need one, and a Google row's username may be NULL.
     let usernames: Vec<String> = rows
         .iter()
-        .filter(|r| r.get::<Option<String>, _>("caldav_calendar_uri").is_some())
-        .map(|r| r.get("caldav_username"))
+        .filter(|r| r.get::<String, _>("target_kind") == "caldav_calendar")
+        .filter_map(|r| r.get::<Option<String>, _>("caldav_username"))
         .collect();
     let passwords = admin.passwords(&usernames).await;
 
     Ok(rows
         .into_iter()
         .filter_map(|r| {
-            let destination = match r.get::<Option<String>, _>("google_calendar_id") {
-                Some(calendar_id) => Destination::Google(GoogleConfig {
-                    calendar_id,
+            let kind: String = r.get("target_kind");
+            let destination = match kind.as_str() {
+                "google_calendar" => Destination::Google(GoogleConfig {
+                    calendar_id: r.get("target_external_id"),
                     refresh_token: r.get("refresh_token"),
                     client_id: google_app.0.to_string(),
                     client_secret: google_app.1.to_string(),
                     connection_id: r.get("google_connection_id"),
                 }),
-                None => {
+                "caldav_calendar" => {
                     // A CalDAV link needs a password the portal does not
                     // hold; a Google link needs none, which is why the
                     // lookup is here rather than around the whole row.
@@ -187,18 +197,26 @@ pub async fn from_portal(
                         base_url: caldav_base_url.to_string(),
                         username,
                         password,
-                        collection: r.get("caldav_calendar_uri"),
+                        collection: r.get("target_external_id"),
                     })
+                }
+                // Unreachable while the CHECK constraint holds, and dropped
+                // rather than guessed if it ever stops: syncing a row into
+                // the wrong provider is worse than not syncing it.
+                other => {
+                    tracing::warn!(kind = other, "unknown target kind, skipping");
+                    return None;
                 }
             };
             Some(Link {
                 destination,
                 notion_token: r.get("access_token"),
-                notion_parent_page: r
-                    .get::<Option<String>, _>("notion_parent_page")
-                    .unwrap_or_default(),
-                notion_database_id: r.get("notion_database_id"),
-                connection_id: r.get("connection_id"),
+                // A pair's source is always a database the portal recorded,
+                // so there is no page to create one under. Only `from_env`
+                // fills this.
+                notion_parent_page: String::new(),
+                notion_database_id: Some(r.get("notion_database_id")),
+                connection_id: r.get("notion_connection_id"),
             })
         })
         .collect())
